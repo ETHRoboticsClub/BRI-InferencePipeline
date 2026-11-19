@@ -33,7 +33,7 @@ def test_worker_initialization_defaults_and_buffers(loaded_model: Model, ring_bu
     worker = StreamingInferenceWorker(ring_buffer=ring_buffer, model=loaded_model)
 
     assert worker.channels == 8
-    assert worker.window_size == 1040
+    assert worker.window_size == 600
     assert worker.step_size == 20
     assert worker.fs == 200
     assert worker.cadence_hz == 10.0
@@ -44,8 +44,8 @@ def test_worker_initialization_defaults_and_buffers(loaded_model: Model, ring_bu
     assert worker.latest_controls is None
     assert not worker.is_alive()
 
-    assert worker.raw_buffer.shape == (8, 1040)
-    assert worker.filtered_buffer.shape == (8, 1040)
+    assert worker.raw_buffer.shape == (8, 600)
+    assert worker.filtered_buffer.shape == (8, 600)
     assert np.all(worker.raw_buffer == 0.0)
     assert np.all(worker.filtered_buffer == 0.0)
 
@@ -211,15 +211,29 @@ def test_end_to_end_streaming_mock_streamer_and_udp(loaded_model: Model, ring_bu
 
 def test_worker_warmup_and_reset(loaded_model: Model, ring_buffer: EMGRingBuffer) -> None:
     worker = StreamingInferenceWorker(ring_buffer=ring_buffer, model=loaded_model)
-    data = np.random.randn(8, 1040).astype(np.float32)
+    data = np.random.randn(8, 600).astype(np.float32)
     worker.warmup(initial_emg=data)
     assert worker.is_warmed_up
-    assert worker.steps_completed == 52
+    assert worker.steps_completed == 30
 
     worker.reset()
     assert worker.steps_completed == 0
     assert not worker.is_warmed_up
     assert np.all(worker.raw_buffer == 0.0)
+
+
+def test_worker_reactemg_intent_and_lookahead_step(loaded_model: Model, ring_buffer: EMGRingBuffer) -> None:
+    worker = StreamingInferenceWorker(ring_buffer=ring_buffer, model=loaded_model)
+    chunk = np.random.randn(8, 20).astype(np.float32)
+    res = worker.step(raw_chunk=chunk, transmit=False)
+
+    assert 0 <= res.intent_id < 6
+    assert res.intent_name in {"Relax", "Open", "Close", "Wave-In", "Wave-Out", "Pinch"}
+    assert res.class_probs is not None and res.class_probs.shape == (6,)
+    assert np.isclose(np.sum(res.class_probs), 1.0, atol=1e-5)
+    assert worker.latest_intent_id == res.intent_id
+    assert worker.latest_intent_name == res.intent_name
+    assert worker.latest_class_probs is not None
 
 
 def test_worker_invalid_input_and_channel_calibration(loaded_model: Model, ring_buffer: EMGRingBuffer) -> None:

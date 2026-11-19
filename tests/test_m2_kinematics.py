@@ -460,3 +460,37 @@ def test_udp_send_latency_benchmark(mock_udp_receiver):
 
         mean_latency = np.mean(latencies)
         assert mean_latency < 1.0, f"Expected UDP send latency < 1.0 ms, got {mean_latency:.4f} ms"
+
+
+
+def test_reactemg_intent_pose_mapper_6class() -> None:
+    """Verify discrete 6-class intent poses, wrist overrides, and EMA smoothing."""
+    from src.kinematics.intent_mapping import (
+        CLASS_NAMES_6,
+        IntentPoseMapper,
+        intent_to_angles,
+        intent_to_controls,
+    )
+
+    assert CLASS_NAMES_6 == ("Relax", "Open", "Close", "Wave-In", "Wave-Out", "Pinch")
+
+    ctrl_wave_in = intent_to_controls("Wave-In")
+    ctrl_wave_out = intent_to_controls("Wave-Out")
+    assert ctrl_wave_in.shape == (20,) and ctrl_wave_out.shape == (20,)
+    # ctrl[1] = wrj1: Wave-In=0.900, Wave-Out=0.200
+    assert np.isclose(ctrl_wave_in[1], 0.900, atol=1e-5)
+    assert np.isclose(ctrl_wave_out[1], 0.200, atol=1e-5)
+
+    angles_pinch = intent_to_angles("Pinch")
+    assert angles_pinch.shape == (15,)
+    # Pinch flexes thumb & index (< 120 deg) while keeping middle/ring/pinky extended (>= 170 deg)
+    assert np.mean(angles_pinch[:6]) < 110.0
+    assert np.min(angles_pinch[6:]) >= 170.0
+
+    mapper = IntentPoseMapper(transition_alpha=0.5)
+    angles_open, _ = mapper.step("Open")
+    np.testing.assert_allclose(angles_open, 180.0, atol=1e-4)
+    angles_close_step1, ctrl_close_step1 = mapper.step("Close")
+    assert ctrl_close_step1.shape == (20,)
+    # After 1 EMA step toward Close, angles lie strictly between Open (180) and Close (~70..110)
+    assert np.all(angles_close_step1 < 180.0) and np.all(angles_close_step1 > 70.0)

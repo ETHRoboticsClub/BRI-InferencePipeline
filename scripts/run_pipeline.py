@@ -113,6 +113,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional Bluetooth MAC address of target Myo armband (e.g. 'DC:9C:FE:88:60:AC').",
     )
     parser.add_argument(
+        "--device",
+        type=str,
+        default="auto",
+        help="Torch execution device ('auto', 'cuda', or 'cpu').",
+    )
+    parser.add_argument(
         "--verbose",
         "-v",
         action="store_true",
@@ -266,15 +272,33 @@ def run_pipeline(args: argparse.Namespace) -> int:
     window_size = int(win_cfg.get("total_window", sub_window + (length - 1) * step))
 
     # 2. Initialize Model and load weights
+    intent_cfg = config.get("intent_control", {})
     model = Model(
         channels=channels,
         targets=targets,
         window_size=window_size,
-        length=length,
-        activation=str(model_cfg.get("activation", "relu")),
-        hidden=hidden,
-        downsample=int(model_cfg.get("downsample", 1)),
-        ssm_speed=float(model_cfg.get("ssm_speed", 4.0)),
+        num_classes=int(model_cfg.get("num_classes", 6)),
+        embedding_dim=int(model_cfg.get("embedding_dim", 128)),
+        nhead=int(model_cfg.get("nhead", 4)),
+        num_layers=int(model_cfg.get("num_layers", 2)),
+        dropout=float(model_cfg.get("dropout", 0.15)),
+        activation=str(model_cfg.get("activation", "gelu")),
+        embedding_method=str(model_cfg.get("embedding_method", "linear_projection")),
+        mask_alignment=str(model_cfg.get("mask_alignment", "aligned")),
+        share_pe=bool(model_cfg.get("share_pe", True)),
+        use_input_layernorm=bool(model_cfg.get("use_input_layernorm", True)),
+        lookahead=int(win_cfg.get("lookahead", 50)),
+        step_size=step,
+        maj_vote_range=str(win_cfg.get("maj_vote_range", "future")),
+        likelihood_format=str(win_cfg.get("likelihood_format", "probs")),
+        weight_max_factor=float(win_cfg.get("weight_max_factor", 1.5)),
+        weighting_method=str(win_cfg.get("weighting_method", "equal")),
+        transition_alpha=float(intent_cfg.get("transition_alpha", 0.35)),
+        median_filter_size=int(prep_cfg.get("median_filter_size", 3)),
+        medfilt_order=str(prep_cfg.get("medfilt_order", "before_rec")),
+        scale_divisor=float(prep_cfg.get("scale_divisor", 128.0)),
+        hand_choice=str(prep_cfg.get("hand_choice", "right")),
+        params=config,
     )
 
     weights_path = pathlib.Path(args.weights).resolve()
@@ -313,10 +337,11 @@ def run_pipeline(args: argparse.Namespace) -> int:
         window_size=model.window_size,
         sub_window=sub_window,
         step=step,
-        queue_len=model.length,
+        queue_len=getattr(model, "length", 1),
         fs=fs,
         cadence_hz=args.rate,
         pace_loop=True,
+        device=getattr(args, "device", "auto"),
     )
 
     # 6. Initialize Acquisition Source based on mode
@@ -397,9 +422,16 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 if current_step > last_log_step:
                     latest_res = worker.latest_step_result
                     if latest_res is not None:
+                        conf_pct = (
+                            float(np.max(latest_res.class_probs)) * 100.0
+                            if latest_res.class_probs is not None
+                            else 0.0
+                        )
                         logger.info(
-                            "[LAT] Step %5d | Comp: %5.2f ms | Trans: %5.2f ms | Mean: %5.2f ms",
+                            "[LAT] Step %5d | Intent: %-8s (%5.1f%%) | Comp: %5.2f ms | Trans: %5.2f ms | Mean: %5.2f ms",
                             current_step,
+                            latest_res.intent_name,
+                            conf_pct,
                             latest_res.compute_latency_ms,
                             latest_res.transport_latency_ms,
                             worker.mean_compute_latency_ms,

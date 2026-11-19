@@ -6,40 +6,77 @@ ble:
   raw_mode: true                      # Raw unfiltered 8-channel int8 mode (0x01, 0x03, 0x03, 0x00, 0x00)
 
 preprocessing:
+  mode: "reactemg"        # "reactemg" (medfilt3 -> |x| / 128) vs legacy bandpass
   fs: 200                 # Sampling rate (Hz)
-  bandpass: [15, 95]      # 4th-order Butterworth bandpass cutoff frequencies (Hz)
+  bandpass: [15, 95]      # Retained for legacy SOS filter tests
   notch: 50               # Power-line notch filter center frequency (Hz)
   notch_q: 30             # Notch filter quality factor
   butter_order: 4         # Butterworth filter order
   channels: 8             # Number of EMG channels
+  median_filter_size: 3   # 1D temporal median filter kernel size
+  medfilt_order: "before_rec"
+  scale_divisor: 128.0
+  hand_choice: "right"    # "right" or "left"
 
 normalization:
-  enabled: false          # SSM checkpoint embeds training filtered (channel_mean, channel_std)
-  mode: "checkpoint"
+  enabled: false          # ReactEMG divides rectified raw int8 EMG by 128.0
+  mode: "reactemg"
   buffer_seconds: 5.0
   fixed_scale: 35.0
   min_std: 1.0
 
 windowing:
-  sub_window: 60          # Sub-window length in samples (300 ms at 200 Hz)
-  step: 20                # Sub-window stride in samples (100 ms at 200 Hz, 10 Hz inference)
-  queue_len: 50           # Number of tangent-space steps (k=5 * 10 steps)
-  total_window: 1040      # Total samples in receptive field ((queue_len - 1) * step + sub_window)
+  window_size: 600        # 3.0 s context window at 200 Hz
+  sub_window: 600         # ReactEMG full context window
+  step: 20                # Emit stabilized intent every 20 samples (10 Hz hold period s=20)
+  queue_len: 1            # Single 600-sample transformer sequence
+  total_window: 600       # (queue_len - 1) * step + sub_window == 600
+  lookahead: 50           # Smoothed look-ahead horizon (0.25 s at 200 Hz)
+  inference_stride: 5     # Evaluate overlapping windows every 5 samples (or 1 on GPU)
+  maj_vote_range: "future"
+  likelihood_format: "probs"
+  weight_max_factor: 1.5
+  weighting_method: "equal"
 
 socket:
   host: "127.0.0.1"
   port: 5005
 
 model:
+  arch: "reactemg"
   channels: 8
   targets: 15
-  length: 50
-  k: 5
-  activation: "relu"
-  hidden: 64
-  downsample: 1
-  ssm_speed: 4
+  num_classes: 6
+  window_size: 600
+  length: 1
+  embedding_dim: 128
+  nhead: 4
+  num_layers: 2
+  dropout: 0.15
+  activation: "gelu"
+  embedding_method: "linear_projection"
+  mask_alignment: "aligned"
+  share_pe: true
+  use_input_layernorm: true
   weights_path: "models/best_model.pt"
+
+intent_control:
+  transition_alpha: 0.35
+  class_names: ["Relax", "Open", "Close", "Wave-In", "Wave-Out", "Pinch"]
+  canonical_angles_deg:
+    Relax:    [155.0, 165.0, 165.0, 155.0, 155.0, 165.0, 152.0, 152.0, 165.0, 150.0, 150.0, 165.0, 148.0, 150.0, 165.0]
+    Open:     [180.0, 180.0, 180.0, 180.0, 180.0, 180.0, 180.0, 180.0, 180.0, 180.0, 180.0, 180.0, 180.0, 180.0, 180.0]
+    Close:    [110.0,  95.0,  95.0,  90.0,  70.0,  90.0,  90.0,  70.0,  90.0,  90.0,  70.0,  90.0,  90.0,  70.0,  90.0]
+    Wave-In:  [155.0, 165.0, 165.0, 155.0, 155.0, 165.0, 152.0, 152.0, 165.0, 150.0, 150.0, 165.0, 148.0, 150.0, 165.0]
+    Wave-Out: [155.0, 165.0, 165.0, 155.0, 155.0, 165.0, 152.0, 152.0, 165.0, 150.0, 150.0, 165.0, 148.0, 150.0, 165.0]
+    Pinch:    [115.0, 100.0,  95.0,  95.0,  80.0,  95.0, 175.0, 175.0, 175.0, 175.0, 175.0, 175.0, 175.0, 175.0, 175.0]
+  wrist_overrides:
+    Relax:    {"wrj2": 0.750, "wrj1": 0.588}
+    Open:     {"wrj2": 0.750, "wrj1": 0.588}
+    Close:    {"wrj2": 0.750, "wrj1": 0.588}
+    Wave-In:  {"wrj2": 0.750, "wrj1": 0.900}
+    Wave-Out: {"wrj2": 0.750, "wrj1": 0.200}
+    Pinch:    {"wrj2": 0.750, "wrj1": 0.588}
 
 kinematics:
   hand_side: "right"

@@ -164,7 +164,7 @@ class EMGVisualizerApp:
         self.root.after(50, self._update_loop)
 
     def _init_inference_engine(self, model_path: str | Path | None) -> None:
-        """Load pretrained SSM model and initialize streaming worker."""
+        """Load pretrained ReactEMG classifier model and initialize streaming worker."""
         self.model = Model(channels=8, targets=15)
         if model_path:
             path = Path(model_path)
@@ -176,7 +176,7 @@ class EMGVisualizerApp:
         if path.is_file():
             try:
                 self.model.load_pretrained_weights(path, map_location="cpu")
-                logger.info("Loaded TRR weights from %s", path)
+                logger.info("Loaded ReactEMG weights from %s", path)
             except Exception as exc:
                 logger.warning("Failed to load weights from %s: %s", path, exc)
         else:
@@ -199,8 +199,9 @@ class EMGVisualizerApp:
                 model=self.model,
                 udp_sender=self.udp_sender,
                 window_size=self.model.window_size,
-                queue_len=self.model.length,
+                queue_len=getattr(self.model, "length", 1),
                 pace_loop=True,
+                device="auto",
             )
         except Exception as exc:
             logger.warning("StreamingInferenceWorker creation failed: %s", exc)
@@ -909,10 +910,18 @@ class EMGVisualizerApp:
             self.status_lbl.configure(bg="#3a2a00", fg="#ffab00")
 
         inf_ms = 0.0
+        intent_str = "Relax"
+        conf_str = ""
         if self.worker is not None:
             inf_ms = getattr(self.worker, "latest_compute_latency_ms", 0.0)
+            intent_str = getattr(self.worker, "latest_intent_name", "Relax")
+            probs = getattr(self.worker, "latest_class_probs", None)
+            if probs is not None and len(probs) > 0:
+                conf_str = f" ({float(np.max(probs)) * 100.0:.0f}%)"
 
-        self.perf_lbl.configure(text=f"{self.sample_rate_est:.1f}Hz | TRR:{inf_ms:.1f}ms | GUI:{self.fps:.0f}FPS")
+        self.perf_lbl.configure(
+            text=f"{self.sample_rate_est:.1f}Hz | {intent_str}{conf_str} | {inf_ms:.1f}ms | GUI:{self.fps:.0f}FPS"
+        )
 
     def _render_signals_and_kinematics(self) -> None:
         """Pull latest samples, update sEMG traces, TRR inferred angles, and control meters."""
