@@ -16,6 +16,7 @@ import threading
 import time
 from typing import Any, Sequence
 
+import numpy as np
 import yaml
 
 # Ensure project root is present on sys.path
@@ -399,6 +400,12 @@ def run_pipeline(args: argparse.Namespace) -> int:
         elif ble_client is not None:
             ble_client.start(wait_ready=False)
             active_mode_str = "ble (physical armband)"
+
+        # Warm up compute kernels before starting timed inference loop
+        if hasattr(worker.model, "predict_intent_step"):
+            _ = worker.model.predict_intent_step(np.zeros((channels, window_size), dtype=np.float32))
+            if hasattr(worker.model, "reset"):
+                worker.model.reset()
 
         # Start inference worker
         worker.start()
