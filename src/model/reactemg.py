@@ -79,15 +79,20 @@ class Any2Any_Model(nn.Module):
         )
 
         self.emg_modality_specific_embedding = nn.ParameterDict(
-            {"emg_id_embedding": nn.Parameter(torch.randn(1, 1, self.embedding_dim))}
+            {"emg_id_embedding": nn.Parameter(torch.empty(1, 1, self.embedding_dim))}
         )
-        self.action_modality_specific_embedding = nn.Parameter(torch.randn(1, 1, self.embedding_dim))
+        nn.init.uniform_(self.emg_modality_specific_embedding["emg_id_embedding"], a=-0.02, b=0.02)
 
-        self.emg_positional_encoding = nn.Parameter(torch.randn(1, self.window_size, self.embedding_dim))
+        self.action_modality_specific_embedding = nn.Parameter(torch.empty(1, 1, self.embedding_dim))
+        nn.init.uniform_(self.action_modality_specific_embedding, a=-0.02, b=0.02)
+
+        self.emg_positional_encoding = nn.Parameter(torch.empty(1, self.window_size, self.embedding_dim))
+        nn.init.uniform_(self.emg_positional_encoding, a=-0.02, b=0.02)
         if self.share_pe:
             self.action_positional_encoding = self.emg_positional_encoding
         else:
-            self.action_positional_encoding = nn.Parameter(torch.randn(1, self.window_size, self.embedding_dim))
+            self.action_positional_encoding = nn.Parameter(torch.empty(1, self.window_size, self.embedding_dim))
+            nn.init.uniform_(self.action_positional_encoding, a=-0.02, b=0.02)
 
         if self.embedding_method != "linear_projection":
             raise ValueError(f"Unsupported embedding_method: {self.embedding_method!r}")
@@ -95,7 +100,8 @@ class Any2Any_Model(nn.Module):
         self.emg_embedding = nn.Conv1d(
             in_channels=self.channels, out_channels=self.embedding_dim, kernel_size=1
         )
-        self.linear_projection_learnable_mask = nn.Parameter(torch.randn(1, self.embedding_dim, 1))
+        self.linear_projection_learnable_mask = nn.Parameter(torch.empty(1, self.embedding_dim, 1))
+        nn.init.uniform_(self.linear_projection_learnable_mask, a=-0.02, b=0.02)
         self.emg_output_projection = nn.Conv1d(
             in_channels=self.embedding_dim, out_channels=self.channels, kernel_size=1
         )
@@ -175,7 +181,14 @@ class Any2Any_Model(nn.Module):
         src = torch.cat([emg_tokens, action_tokens], dim=1)
         seq_len = src.size(1)
 
-        task3_rows = (task_idx == 3).nonzero(as_tuple=False).flatten()
+        if isinstance(task_idx, int):
+            task_idx_t = torch.full((batch_size,), task_idx, dtype=torch.long, device=src.device)
+        elif not torch.is_tensor(task_idx):
+            task_idx_t = torch.as_tensor(task_idx, dtype=torch.long, device=src.device).reshape(-1)
+        else:
+            task_idx_t = task_idx.reshape(-1)
+
+        task3_rows = (task_idx_t == 3).nonzero(as_tuple=False).flatten()
         if task3_rows.numel() > 0:
             attention_mask = torch.zeros((batch_size, seq_len, seq_len), dtype=torch.bool, device=src.device)
             attention_mask[task3_rows, : self.window_size, self.window_size :] = True
@@ -203,8 +216,12 @@ class Any2Any_Model(nn.Module):
 
         return emg_output, action_output
 
-    def predict_action_logits(self, emg_window: torch.Tensor) -> torch.Tensor:
-        """Query all intent tokens with ``<MASK>`` and return ``(B, W, num_classes)`` logits."""
+    def predict_action_logits(
+        self,
+        emg_window: torch.Tensor,
+        include_mask_token: bool = False,
+    ) -> torch.Tensor:
+        """Query all intent tokens with ``<MASK>`` and return ``(B, W, num_classes[+1])`` logits."""
         batch_size = emg_window.size(0)
         mask_actions = torch.full(
             (batch_size, self.window_size),
@@ -215,7 +232,7 @@ class Any2Any_Model(nn.Module):
         task_idx = torch.zeros(batch_size, dtype=torch.long, device=emg_window.device)
         mask_pos_emg = torch.zeros_like(emg_window, dtype=torch.bool)
         _, action_out = self.forward(emg_window, mask_actions, task_idx, mask_pos_emg)
-        return action_out[:, :, : self.num_classes]
+        return action_out if include_mask_token else action_out[:, :, : self.num_classes]
 
 
 def _softmax(logits: np.ndarray, axis: int = -1) -> np.ndarray:
@@ -226,7 +243,7 @@ def _softmax(logits: np.ndarray, axis: int = -1) -> np.ndarray:
 
 @dataclass
 class LookaheadLogitAggregator:
-    """Streaming smoothed look-ahead aggregator implementing ReactEMG Section III-C."""
+    """Streaming smoothed look-ahead aggregator implementing ReactEMG live_inference.py."""
 
     window_size: int = 600
     lookahead: int = 50
@@ -234,19 +251,25 @@ class LookaheadLogitAggregator:
     maj_vote_range: str = "future"
     likelihood_format: str = "probs"
     weight_max_factor: float = 1.5
-    weighting_method: str = "equal"
+    weighting_method: str = "linear"
     num_classes: int = 6
 
     _current_step: int = field(default=0, init=False, repr=False)
     _last_decision_step: int = field(default=-10_000_000, init=False, repr=False)
     _last_pred: int = field(default=0, init=False, repr=False)
     _last_probs: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.float32), init=False, repr=False)
-    _timestep_logits: dict[int, list[np.ndarray]] = field(default_factory=dict, init=False, repr=False)
+    _window_buffer: deque[tuple[int, np.ndarray]] = field(default_factory=deque, init=False, repr=False)
     _history: deque[int] = field(default_factory=lambda: deque(maxlen=2048), init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.lookahead = max(0, min(int(self.lookahead), self.window_size - 1))
         self.step_size = max(1, int(self.step_size))
+        if self.maj_vote_range not in ("future", "single"):
+            raise ValueError(f"Unsupported maj_vote_range {self.maj_vote_range!r}; expected 'future' or 'single'")
+        if self.likelihood_format not in ("probs", "logits", "argmax"):
+            raise ValueError(
+                f"Unsupported likelihood_format {self.likelihood_format!r}; expected 'probs', 'logits', or 'argmax'"
+            )
         self.reset()
 
     def reset(self) -> None:
@@ -254,55 +277,104 @@ class LookaheadLogitAggregator:
         self._last_decision_step = -10_000_000
         self._last_pred = 0
         self._last_probs = np.full(self.num_classes, 1.0 / max(1, self.num_classes), dtype=np.float32)
-        self._timestep_logits.clear()
+        self._window_buffer = deque(maxlen=max(self.lookahead + 16, self.lookahead + self.step_size + 4))
         self._history.clear()
 
-    def push_window_logits(self, logits_wc: np.ndarray, step_increment: int = 20) -> tuple[int, np.ndarray]:
-        """Push ``(W, num_classes)`` logits from window ending at current streaming step."""
+    def push_window_logits(
+        self,
+        logits_wc: np.ndarray,
+        window_end_index: int | None = None,
+        step_increment: int | None = None,
+        update: bool | None = None,
+    ) -> tuple[int, np.ndarray]:
+        """Push ``(W, num_classes[+1])`` logits into the circular buffer and aggregate look-ahead.
+
+        Matches ``roamlab/reactemg/live_inference.py::aggregate_logits``: for target time
+        ``t = latest_end - lookahead``, every stored window ending at ``win_end`` in ``[t, latest_end]``
+        contributes ``relevant_chunk = window_logits[offset:, :]`` (when ``maj_vote_range == "future"``),
+        converted via softmax when ``likelihood_format == "probs"``, weighted across future distance,
+        and averaged by total weighted row count ``sum(relevant_chunk.shape[0] * w_i)``.
+        """
         arr = np.asarray(logits_wc, dtype=np.float32)
-        if arr.shape != (self.window_size, self.num_classes):
-            raise ValueError(f"Expected logits shape ({self.window_size}, {self.num_classes}), got {arr.shape}")
+        if arr.ndim != 2 or arr.shape[0] != self.window_size or arr.shape[1] not in (self.num_classes, self.num_classes + 1):
+            raise ValueError(
+                f"Expected logits shape ({self.window_size}, {self.num_classes}[+1]), got {arr.shape}"
+            )
 
-        end_t = self._current_step
+        if window_end_index is not None:
+            end_t = int(window_end_index)
+            self._current_step = end_t + 1
+        else:
+            end_t = self._current_step
+            inc = self.step_size if step_increment is None else max(1, int(step_increment))
+            self._current_step = end_t + inc
+
+        self._window_buffer.append((end_t, arr))
+
         start_t = end_t - self.window_size + 1
-        horizon_start = max(start_t, end_t - self.lookahead - self.step_size)
-        for tau in range(horizon_start, end_t + 1):
-            local_idx = tau - start_t
-            self._timestep_logits.setdefault(tau, []).append(arr[local_idx])
+        t = max(start_t, end_t - self.lookahead)
+        should_update = (
+            bool(update)
+            if update is not None
+            else ((end_t - self._last_decision_step) >= self.step_size or self._last_decision_step < 0)
+        )
 
-        target_tau = max(start_t, end_t - self.lookahead)
-        should_update = (end_t - self._last_decision_step) >= self.step_size or self._last_decision_step < 0
+        if should_update:
+            valid_windows = sorted(
+                ((win_end, win_arr) for win_end, win_arr in self._window_buffer if t <= win_end <= end_t),
+                key=lambda item: item[0],
+            )
+            if not valid_windows:
+                valid_windows = [(end_t, arr)]
 
-        if should_update and target_tau in self._timestep_logits:
-            candidates = self._timestep_logits[target_tau]
-            if self.maj_vote_range == "single":
-                candidates = [candidates[-1]]
-            stacked = np.stack(candidates, axis=0).astype(np.float64)
+            weighted_sum: np.ndarray | None = None
+            total_weight = 0.0
 
-            values = _softmax(stacked, axis=-1) if self.likelihood_format == "probs" else stacked
-            n = values.shape[0]
-            if self.weighting_method in ("weighted", "linear") and n > 1:
-                ramp = np.linspace(1.0, float(self.weight_max_factor), n, dtype=np.float64)
-                weights = (ramp / np.sum(ramp))[:, np.newaxis]
-            else:
-                weights = np.full((n, 1), 1.0 / n, dtype=np.float64)
+            for win_end, win_arr in valid_windows:
+                offset = self.window_size - 1 - (win_end - t)
+                offset = max(0, min(self.window_size - 1, offset))
 
-            agg = np.sum(values * weights, axis=0)
-            if self.likelihood_format == "logits":
-                probs = _softmax(agg, axis=-1).astype(np.float32)
-            else:
-                probs = (agg / max(float(np.sum(agg)), 1e-12)).astype(np.float32)
+                if self.maj_vote_range == "future":
+                    relevant_chunk = win_arr[offset:, :]
+                else:
+                    relevant_chunk = win_arr[offset : offset + 1, :]
 
-            self._last_pred = int(np.argmax(probs))
-            self._last_probs = probs
-            self._last_decision_step = end_t
-            self._history.append(self._last_pred)
+                if self.likelihood_format == "probs":
+                    scores = _softmax(relevant_chunk.astype(np.float64), axis=-1)
+                elif self.likelihood_format == "argmax":
+                    cls_ids = np.argmax(relevant_chunk[:, : self.num_classes], axis=-1)
+                    scores = np.zeros_like(relevant_chunk, dtype=np.float64)
+                    scores[np.arange(len(cls_ids)), cls_ids] = 1.0
+                else:
+                    scores = relevant_chunk.astype(np.float64)
 
-        prune_before = target_tau - self.step_size
-        for stale in [k for k in self._timestep_logits if k < prune_before]:
-            del self._timestep_logits[stale]
+                future_distance = min(self.lookahead, max(0, win_end - t))
+                if self.lookahead == 0:
+                    w = 1.0
+                elif self.weighting_method in ("linear", "weighted"):
+                    w = 1.0 + (float(self.weight_max_factor) - 1.0) * (
+                        float(future_distance) / float(self.lookahead)
+                    )
+                else:
+                    w = 1.0
 
-        self._current_step += max(1, int(step_increment))
+                if weighted_sum is None:
+                    weighted_sum = np.zeros(scores.shape[-1], dtype=np.float64)
+                weighted_sum += np.sum(scores, axis=0) * w
+                total_weight += float(relevant_chunk.shape[0]) * w
+
+            if weighted_sum is not None and total_weight > 0.0:
+                avg_scores = weighted_sum / total_weight
+                valid_scores = avg_scores[: self.num_classes]
+                self._last_pred = int(np.argmax(valid_scores))
+                if self.likelihood_format == "logits":
+                    self._last_probs = _softmax(valid_scores, axis=-1).astype(np.float32)
+                else:
+                    total = float(np.sum(valid_scores))
+                    self._last_probs = (valid_scores / max(total, 1e-12)).astype(np.float32)
+                self._last_decision_step = end_t
+                self._history.append(self._last_pred)
+
         return self._last_pred, self._last_probs.copy()
 
 
@@ -330,10 +402,11 @@ class ReactEMGClassifier(BaseEMGModel):
         use_input_layernorm: bool = True,
         lookahead: int = 50,
         step_size: int = 20,
+        inference_stride: int | None = None,
         maj_vote_range: str = "future",
         likelihood_format: str = "probs",
         weight_max_factor: float = 1.5,
-        weighting_method: str = "equal",
+        weighting_method: str = "linear",
         transition_alpha: float = 0.35,
         median_filter_size: int = 3,
         medfilt_order: str = "before_rec",
@@ -353,6 +426,9 @@ class ReactEMGClassifier(BaseEMGModel):
         self.scale_divisor = float(scale_divisor)
         self.hand_choice = str(hand_choice)
         self.params = dict(params) if params is not None else None
+        self.inference_stride: int | None = (
+            int(inference_stride) if inference_stride is not None and int(inference_stride) > 0 else None
+        )
 
         self.backbone = Any2Any_Model(
             embedding_dim=int(embedding_dim),
@@ -390,6 +466,10 @@ class ReactEMGClassifier(BaseEMGModel):
         self.last_class_probs: np.ndarray = np.full(
             self.num_classes, 1.0 / max(1, self.num_classes), dtype=np.float32
         )
+        self._history_capacity: int = self.window_size + max(int(lookahead), 64)
+        self._emg_history: np.ndarray = np.zeros((0, self.channels), dtype=np.float32)
+        self._history_total_samples: int = 0
+        self._last_end_index: int = -1
 
     def reset(self) -> None:
         self.aggregator.reset()
@@ -397,6 +477,27 @@ class ReactEMGClassifier(BaseEMGModel):
         self.last_intent_id = 0
         self.last_intent_name = self.class_names[0]
         self.last_class_probs = np.full(self.num_classes, 1.0 / max(1, self.num_classes), dtype=np.float32)
+        self._emg_history = np.zeros((0, self.channels), dtype=np.float32)
+        self._history_total_samples = 0
+        self._last_end_index = -1
+
+    def _effective_inference_stride(self, dev: torch.device) -> int:
+        if self.inference_stride is not None:
+            return self.inference_stride
+        return 2 if dev.type == "cuda" else 5
+
+    @staticmethod
+    def _to_raw_tc(raw_window: np.ndarray, channels: int) -> np.ndarray:
+        arr = np.asarray(raw_window, dtype=np.float32)
+        if arr.ndim != 2:
+            raise ValueError(f"Expected 2D EMG window, got shape {arr.shape}")
+        if arr.shape[0] == channels and arr.shape[1] != channels:
+            return arr.T
+        if arr.shape[1] == channels:
+            return arr
+        if arr.shape[0] <= 16 and arr.shape[1] > arr.shape[0]:
+            return arr.T
+        return arr
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Map EMG batch ``(B, C, W)`` or ``(B, W, C)`` -> ``(B, 15)`` joint angles in ``[0, 180]``."""
@@ -433,37 +534,117 @@ class ReactEMGClassifier(BaseEMGModel):
         self,
         raw_window: np.ndarray,
         step_increment: int | None = None,
+        window_end_index: int | None = None,
     ) -> tuple[int, str, np.ndarray, np.ndarray, np.ndarray]:
-        """Run one streaming ReactEMG inference + look-ahead smoothing + pose step.
+        """Run streaming ReactEMG batched sliding-window inference + look-ahead aggregation.
 
         Args:
             raw_window: Un-bandpassed Myo sEMG window ``(C, W)`` or ``(W, C)``.
             step_increment: Number of new samples since previous step (defaults to ``step_size``).
+            window_end_index: Optional monotonic sample index of the rightmost sample in ``raw_window``.
 
         Returns:
             ``(intent_id, intent_name, class_probs, smoothed_angles_15, controls_20)``
         """
         self.eval()
+        dev = self.backbone.emg_embedding.weight.device
+        raw_tc = self._to_raw_tc(raw_window, self.channels)
+
+        if window_end_index is not None:
+            end_idx = int(window_end_index)
+            delta = (end_idx - self._last_end_index) if self._last_end_index >= 0 else min(
+                end_idx + 1, int(step_increment) if step_increment is not None else raw_tc.shape[0]
+            )
+            delta = max(1, min(delta, raw_tc.shape[0]))
+            if delta > 0:
+                new_samples = raw_tc[-delta:, :]
+                if self._emg_history.shape[0] == 0:
+                    self._emg_history = new_samples.copy()
+                else:
+                    self._emg_history = np.concatenate([self._emg_history, new_samples], axis=0)
+                if self._emg_history.shape[0] > self._history_capacity:
+                    self._emg_history = self._emg_history[-self._history_capacity :, :]
+                self._history_total_samples += delta
+            self._last_end_index = end_idx
+
+            if delta > 1 and self._emg_history.shape[0] >= self.window_size:
+                stride = self._effective_inference_stride(dev)
+                first_new_end = end_idx - delta + 1
+                # Include dense strided windows inside (end_idx - delta, end_idx], always ending on end_idx
+                offsets_from_end = list(range(0, delta, stride))
+                win_ends = sorted(end_idx - off for off in offsets_from_end if end_idx - off >= self.window_size - 1 and end_idx - off >= first_new_end)
+                if not win_ends or win_ends[-1] != end_idx:
+                    win_ends.append(end_idx)
+
+                cond_hist = preprocess_reactemg_window(
+                    self._emg_history,
+                    median_filter_size=self.median_filter_size,
+                    medfilt_order=self.medfilt_order,
+                    scale_divisor=self.scale_divisor,
+                    hand_choice=self.hand_choice,
+                )
+                hist_len = cond_hist.shape[0]
+                batch_windows: list[np.ndarray] = []
+                valid_ends: list[int] = []
+                for we in win_ends:
+                    rel_end = hist_len - (end_idx - we)
+                    rel_start = rel_end - self.window_size
+                    if rel_start >= 0 and rel_end <= hist_len:
+                        batch_windows.append(cond_hist[rel_start:rel_end, :])
+                        valid_ends.append(we)
+
+                if batch_windows:
+                    x_batch = torch.from_numpy(np.stack(batch_windows, axis=0)).to(device=dev, dtype=torch.float32)
+                    logits_batch = (
+                        self.backbone.predict_action_logits(x_batch, include_mask_token=True)
+                        .detach()
+                        .cpu()
+                        .numpy()
+                    )
+                    n_wins = len(valid_ends)
+                    intent_id = self.last_intent_id
+                    class_probs = self.last_class_probs
+                    for b_i, we in enumerate(valid_ends):
+                        intent_id, class_probs = self.aggregator.push_window_logits(
+                            logits_batch[b_i],
+                            window_end_index=we,
+                            update=(b_i == n_wins - 1),
+                        )
+
+                    intent_name = self.class_names[intent_id] if intent_id < len(self.class_names) else str(intent_id)
+                    angles_deg, controls = self.pose_mapper.step(intent_id)
+                    self.last_intent_id = intent_id
+                    self.last_intent_name = intent_name
+                    self.last_class_probs = class_probs
+                    return intent_id, intent_name, class_probs, angles_deg, controls
+
+        # Single-window fallback (standalone calls or initial warmup before window_size samples arrive)
         emg_tc = preprocess_reactemg_window(
-            raw_window,
+            raw_tc,
             median_filter_size=self.median_filter_size,
             medfilt_order=self.medfilt_order,
             scale_divisor=self.scale_divisor,
             hand_choice=self.hand_choice,
         )
-
         if emg_tc.shape[0] < self.window_size:
             pad = np.zeros((self.window_size - emg_tc.shape[0], self.channels), dtype=np.float32)
             emg_tc = np.concatenate([pad, emg_tc], axis=0)
         elif emg_tc.shape[0] > self.window_size:
             emg_tc = emg_tc[-self.window_size :, :]
 
-        dev = self.backbone.emg_embedding.weight.device
         x_t = torch.from_numpy(emg_tc[np.newaxis, ...]).to(device=dev, dtype=torch.float32)
-        logits_wc = self.backbone.predict_action_logits(x_t)[0].detach().cpu().numpy()
+        logits_wc = self.backbone.predict_action_logits(x_t, include_mask_token=True)[0].detach().cpu().numpy()
 
-        inc = self.aggregator.step_size if step_increment is None else int(step_increment)
-        intent_id, class_probs = self.aggregator.push_window_logits(logits_wc, step_increment=inc)
+        if window_end_index is not None:
+            intent_id, class_probs = self.aggregator.push_window_logits(
+                logits_wc,
+                window_end_index=int(window_end_index),
+                update=True,
+            )
+        else:
+            inc = self.aggregator.step_size if step_increment is None else int(step_increment)
+            intent_id, class_probs = self.aggregator.push_window_logits(logits_wc, step_increment=inc)
+
         intent_name = self.class_names[intent_id] if intent_id < len(self.class_names) else str(intent_id)
         angles_deg, controls = self.pose_mapper.step(intent_id)
 
@@ -527,7 +708,8 @@ class ReactEMGClassifier(BaseEMGModel):
                 ).to(target_dev)
                 self.aggregator.window_size = ckpt_win
                 self.aggregator.num_classes = ckpt_classes
-                self.aggregator.reset()
+                self._history_capacity = self.window_size + max(self.aggregator.lookahead, 64)
+                self.reset()
 
         if isinstance(ckpt, dict) and "model_info" in ckpt and isinstance(ckpt["model_info"], dict):
             raw_state = ckpt["model_info"].get("model_state_dict", ckpt["model_info"])

@@ -36,11 +36,16 @@ logger = logging.getLogger("run_pipeline")
 
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "src" / "params.yaml"
 DEFAULT_WEIGHTS_PATH = PROJECT_ROOT / "models" / "best_model.pt"
+DEFAULT_DEMO_PATH = PROJECT_ROOT / "data" / "recordings" / "reactemg_6class_demo.npz"
 DEFAULT_RECORDING_PATH = PROJECT_ROOT / "data" / "recordings" / "myo_intrasubject.npz"
 DEFAULT_DATA_PATH = (
-    DEFAULT_RECORDING_PATH
-    if DEFAULT_RECORDING_PATH.is_file()
-    else PROJECT_ROOT.parent / "BRI-TrainingPipeline" / "data" / "raw" / "emg_fk" / "subject_01_trial_01.npz"
+    DEFAULT_DEMO_PATH
+    if DEFAULT_DEMO_PATH.is_file()
+    else (
+        DEFAULT_RECORDING_PATH
+        if DEFAULT_RECORDING_PATH.is_file()
+        else PROJECT_ROOT.parent / "BRI-TrainingPipeline" / "data" / "raw" / "emg_fk" / "subject_01_trial_01.npz"
+    )
 )
 
 
@@ -290,10 +295,11 @@ def run_pipeline(args: argparse.Namespace) -> int:
         use_input_layernorm=bool(model_cfg.get("use_input_layernorm", True)),
         lookahead=int(win_cfg.get("lookahead", 50)),
         step_size=step,
+        inference_stride=win_cfg.get("inference_stride"),
         maj_vote_range=str(win_cfg.get("maj_vote_range", "future")),
         likelihood_format=str(win_cfg.get("likelihood_format", "probs")),
         weight_max_factor=float(win_cfg.get("weight_max_factor", 1.5)),
-        weighting_method=str(win_cfg.get("weighting_method", "equal")),
+        weighting_method=str(win_cfg.get("weighting_method", "linear")),
         transition_alpha=float(intent_cfg.get("transition_alpha", 0.35)),
         median_filter_size=int(prep_cfg.get("median_filter_size", 3)),
         medfilt_order=str(prep_cfg.get("medfilt_order", "before_rec")),

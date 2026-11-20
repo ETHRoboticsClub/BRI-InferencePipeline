@@ -32,11 +32,11 @@ windowing:
   queue_len: 1            # Single 600-sample transformer sequence
   total_window: 600       # (queue_len - 1) * step + sub_window == 600
   lookahead: 50           # Smoothed look-ahead horizon (0.25 s at 200 Hz)
-  inference_stride: 5     # Evaluate overlapping windows every 5 samples (or 1 on GPU)
+  inference_stride: null  # Auto: 2 on CUDA, 5 on CPU (or explicit integer stride)
   maj_vote_range: "future"
   likelihood_format: "probs"
   weight_max_factor: 1.5
-  weighting_method: "equal"
+  weighting_method: "linear"
 
 socket:
   host: "127.0.0.1"

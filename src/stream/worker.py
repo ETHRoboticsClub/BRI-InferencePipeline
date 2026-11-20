@@ -272,10 +272,11 @@ class StreamingInferenceWorker:
                 use_input_layernorm=bool(model_cfg.get("use_input_layernorm", True)),
                 lookahead=int(win_cfg.get("lookahead", 50)),
                 step_size=int(win_cfg.get("step", self.step_size)),
+                inference_stride=win_cfg.get("inference_stride"),
                 maj_vote_range=str(win_cfg.get("maj_vote_range", "future")),
                 likelihood_format=str(win_cfg.get("likelihood_format", "probs")),
                 weight_max_factor=float(win_cfg.get("weight_max_factor", 1.5)),
-                weighting_method=str(win_cfg.get("weighting_method", "equal")),
+                weighting_method=str(win_cfg.get("weighting_method", "linear")),
                 transition_alpha=float(intent_cfg.get("transition_alpha", 0.35)),
                 median_filter_size=int(prep_cfg.get("median_filter_size", 3)),
                 medfilt_order=str(prep_cfg.get("medfilt_order", "before_rec")),
@@ -544,6 +545,7 @@ class StreamingInferenceWorker:
             self._filtered_buffer[:, -self.step_size :] = filtered_chunk
             self._raw_samples_accumulated += self.step_size
             self._samples_processed += self.step_size
+            samples_processed_now = self._samples_processed
             if is_reactemg:
                 raw_snapshot = self._raw_buffer[self.channel_perm].copy()
             else:
@@ -551,7 +553,9 @@ class StreamingInferenceWorker:
 
         if is_reactemg:
             intent_id, intent_name, class_probs, angles_deg, controls = self.model.predict_intent_step(
-                raw_snapshot, step_increment=self.step_size
+                raw_snapshot,
+                step_increment=self.step_size,
+                window_end_index=samples_processed_now - 1,
             )
             t_compute_end = time.perf_counter()
             compute_latency_ms = (t_compute_end - t_compute_start) * 1000.0
