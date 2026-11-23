@@ -276,7 +276,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
     window_size = int(win_cfg.get("total_window", model_cfg.get("window_size", sub_window + (length - 1) * step)))
 
     # 2. Initialize Model and load weights
-    if str(model_cfg.get("arch", "waveformer")).lower() in ("waveformer", "reactemg"):
+    if str(model_cfg.get("arch", "waveformer")).lower() == "waveformer":
         model = build_model_from_config(config)
     else:
         model = Model(

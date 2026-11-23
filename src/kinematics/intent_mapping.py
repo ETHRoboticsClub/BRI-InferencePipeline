@@ -1,4 +1,4 @@
-"""6-class discrete ReactEMG intent -> 15-DOF hand angles and 20-DOF MuJoCo Shadow Hand pose mapper."""
+"""6-class discrete WaveFormer intent -> 15-DOF hand angles and 20-DOF MuJoCo Shadow Hand pose mapper."""
 
 from __future__ import annotations
 

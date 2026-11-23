@@ -463,7 +463,7 @@ def test_udp_send_latency_benchmark(mock_udp_receiver):
 
 
 
-def test_reactemg_intent_pose_mapper_6class() -> None:
+def test_intent_pose_mapper_6class() -> None:
     """Verify discrete 6-class intent poses, wrist overrides, and EMA smoothing."""
     from src.kinematics.intent_mapping import (
         CLASS_NAMES_6,

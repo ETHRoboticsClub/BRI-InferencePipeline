@@ -175,7 +175,7 @@ class EMGVisualizerApp:
         self.root.after(50, self._update_loop)
 
     def _init_inference_engine(self, model_path: str | Path | None) -> None:
-        """Load pretrained WaveFormer/ReactEMG classifier model and initialize streaming worker."""
+        """Load pretrained WaveFormer classifier model and initialize streaming worker."""
         from src.stream.worker import _load_default_params
 
         cfg = _load_default_params()

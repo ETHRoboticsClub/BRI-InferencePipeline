@@ -6,7 +6,7 @@ Supported gesture taxonomy (`num_classes=6`): `Relax`, `Open`, `Close`, `Wave-In
 
 ## Single-Click Launch (Windows)
 
-Double-click either launcher in the parent workspace folder `C:\Users\pette\Documents\ETHRC_HRI`:
+Double-click either launcher directly inside `BRI-InferencePipeline`:
 - **`run_waveformer_inference.bat`** — One-click launch of the MuJoCo Shadow Hand viewer (`http://localhost:8080`), browser window, and live Myo armband BLE WaveFormer visualizer + UDP controller.
 - **`run_waveformer_mock.bat`** — One-click launch in hardware-free 6-class mock replay mode with the MuJoCo Shadow Hand viewer and live visualizer.
 
@@ -21,6 +21,8 @@ pip install -e ".[dev]"
 ## Structure
 
 ```
+run_waveformer_inference.bat  one-click Windows launcher for MuJoCo + live Myo BLE WaveFormer inference
+run_waveformer_mock.bat       one-click Windows launcher for MuJoCo + 6-class mock replay
 run.sh                       launch MuJoCo Shadow Hand viewer + WaveFormer real-time inference (+ HUD when no args)
 view_emg.sh                  launch MuJoCo Shadow Hand viewer + live 8-channel EMG & intent GUI
 scan_myo.sh                  scan for nearby Myo armbands over BLE
@@ -32,11 +34,10 @@ scripts/
   scan_myo.py                BLE scanner utility
 src/
   params.yaml                WaveFormer preprocessing, 200-sample windowing, 6-class poses, and UDP parameters
-  preprocess.py              preprocess_waveformer_window (signed bipolar / 128 + DC removal) + legacy filters
+  preprocess.py              preprocess_waveformer_window (signed bipolar / 128 + DC removal)
   model/
     base.py                  BaseEMGModel: model-agnostic interface contract
     waveformer.py            WaveFormer, Waveformer_base, and WaveFormerClassifier
-    reactemg.py              Legacy Any2Any_Model and ReactEMGClassifier compatibility
     model.py                 Model export (WaveFormerClassifier) and build_model_from_config
   kinematics/
     intent_mapping.py        6-class IntentPoseMapper (15-DOF hand + wrist overrides + EMA smoothing)

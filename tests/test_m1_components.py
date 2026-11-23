@@ -1,4 +1,4 @@
-"""Unit and regression tests for core preprocessing, WaveFormer classifier, and ReactEMG compat."""
+"""Unit and regression tests for core preprocessing and WaveFormer classifier."""
 
 import time
 from pathlib import Path
@@ -7,7 +7,7 @@ import numpy as np
 import torch
 import yaml
 
-from src.model import BaseEMGModel, Model, ReactEMGClassifier
+from src.model import BaseEMGModel, Model
 from src.preprocess import Preprocess, preprocess_waveformer_window
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -184,14 +184,6 @@ def test_waveformer_model_forward_and_checkpoint_roundtrip(tmp_path: Path) -> No
     model2.eval()
     with torch.no_grad():
         torch.testing.assert_close(model(x_batch), model2(x_batch), atol=1e-5, rtol=1e-5)
-
-
-def test_legacy_reactemg_classifier_still_works() -> None:
-    """Verify legacy ReactEMGClassifier remains importable and runnable."""
-    legacy = ReactEMGClassifier(channels=8, targets=15, num_classes=6, window_size=120)
-    legacy.eval()
-    angles = legacy.predict_window(np.zeros((8, 120), dtype=np.float32))
-    assert angles.shape == (15,)
 
 
 def test_model_forward_latency_device() -> None:

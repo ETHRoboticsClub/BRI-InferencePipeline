@@ -667,7 +667,7 @@ class WaveFormerClassifier(BaseEMGModel):
         self.num_classes = int(num_classes)
         self.handles_normalization = True
         self.is_waveformer = True
-        self.is_reactemg = True  # Enables worker's raw-buffer intent-step execution path
+        self.is_intent_classifier = True  # Enables worker's raw-buffer intent-step execution path
         self.scale_divisor = float(scale_divisor)
         self.hand_choice = str(hand_choice)
         self.remove_dc = bool(remove_dc)

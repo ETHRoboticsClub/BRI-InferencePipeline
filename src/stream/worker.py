@@ -256,11 +256,8 @@ class StreamingInferenceWorker:
         if model is not None:
             self.model = model
         else:
-            if isinstance(self.params, dict) and str(
-                self.params.get("model", {}).get("arch", "waveformer")
-            ).lower() in (
-                "waveformer",
-                "reactemg",
+            if isinstance(self.params, dict) and (
+                str(self.params.get("model", {}).get("arch", "waveformer")).lower() == "waveformer"
             ):
                 resolved_params = dict(self.params)
                 resolved_win = dict(resolved_params.get("windowing", {}))
@@ -551,7 +548,9 @@ class StreamingInferenceWorker:
         norm_chunk = self._normalize_chunk(chunk)
         filtered_chunk = self.preprocessor.filter_chunk(norm_chunk)
 
-        is_reactemg = bool(getattr(self.model, "is_reactemg", False) and hasattr(self.model, "predict_intent_step"))
+        is_intent_classifier = bool(
+            getattr(self.model, "is_intent_classifier", False) and hasattr(self.model, "predict_intent_step")
+        )
 
         with self._state_lock:
             self._raw_buffer[:, : -self.step_size] = self._raw_buffer[:, self.step_size :]
@@ -561,7 +560,7 @@ class StreamingInferenceWorker:
             self._raw_samples_accumulated += self.step_size
             self._samples_processed += self.step_size
             samples_processed_now = self._samples_processed
-            if is_reactemg:
+            if is_intent_classifier:
                 if getattr(self.model, "is_user_calibrated", False):
                     raw_snapshot = self._raw_buffer.copy()
                 else:
@@ -569,7 +568,7 @@ class StreamingInferenceWorker:
             else:
                 window_snapshot = self._filtered_buffer.copy()
 
-        if is_reactemg:
+        if is_intent_classifier:
             intent_id, intent_name, class_probs, angles_deg, controls = self.model.predict_intent_step(
                 raw_snapshot,
                 step_increment=self.step_size,
