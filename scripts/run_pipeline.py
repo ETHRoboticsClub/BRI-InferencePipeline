@@ -295,6 +295,21 @@ def run_pipeline(args: argparse.Namespace) -> int:
     else:
         logger.warning("Weights file not found at %s. Running with initialized weights.", weights_path)
 
+    data_source_path = args.data
+    if data_source_path is None and DEFAULT_DATA_PATH.is_file():
+        data_source_path = DEFAULT_DATA_PATH
+
+    if hasattr(model, "load_calibration"):
+        is_user_recording = data_source_path is not None and (
+            "myo_intrasubject" in str(data_source_path).lower() or "session_" in str(data_source_path).lower()
+        )
+        if args.mode in ("ble", "auto") or is_user_recording:
+            calib_cand = weights_path.parent / "waveformer_calibration.json"
+            if not calib_cand.is_file():
+                calib_cand = PROJECT_ROOT / "models" / "waveformer_calibration.json"
+            if calib_cand.is_file() and model.load_calibration(calib_cand):
+                logger.info("Loaded user WaveFormer calibration from %s", calib_cand)
+
     model.eval()
 
     # 3. Initialize Preprocessor
@@ -326,11 +341,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
         device=getattr(args, "device", "auto"),
     )
 
-    # 6. Initialize Acquisition Source based on mode
-    data_source_path = args.data
-    if data_source_path is None and DEFAULT_DATA_PATH.is_file():
-        data_source_path = DEFAULT_DATA_PATH
-
+    # 6. Initialize Acquisition Source based on mode (data_source_path resolved above)
     streamer: MockMyoStreamer | None = None
     ble_client: BleMyoClient | None = None
     active_mode_str = args.mode

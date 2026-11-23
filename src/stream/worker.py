@@ -9,7 +9,7 @@ import pathlib
 import socket
 import threading
 import time
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 import torch
@@ -379,6 +379,27 @@ class StreamingInferenceWorker:
             "channel_perm": perm.tolist(),
         }
 
+    def calibrate_guided_6class(
+        self,
+        class_segments: Mapping[int, Sequence[np.ndarray] | np.ndarray],
+        save_path: str | pathlib.Path | None = None,
+    ) -> dict[str, Any]:
+        """Run 6-class WaveFormer user calibration (rotation, per-pod scaling, and prototypes)."""
+        if hasattr(self.model, "fit_user_calibration"):
+            info = self.model.fit_user_calibration(class_segments)
+            if save_path is not None and hasattr(self.model, "save_calibration"):
+                self.model.save_calibration(save_path)
+            with self._state_lock:
+                self.channel_perm = np.asarray(info["channel_perm"], dtype=np.int64)
+                self.is_calibrated = True
+            return info
+
+        open_seg = class_segments.get(1)
+        fist_seg = class_segments.get(2)
+        if open_seg is None or fist_seg is None:
+            raise ValueError("Legacy calibrate_guided requires class 1 (Open) and class 2 (Close) segments.")
+        return self.calibrate_guided(open_seg, fist_seg)
+
     @property
     def raw_buffer(self) -> np.ndarray:
         with self._state_lock:
@@ -541,7 +562,10 @@ class StreamingInferenceWorker:
             self._samples_processed += self.step_size
             samples_processed_now = self._samples_processed
             if is_reactemg:
-                raw_snapshot = self._raw_buffer[self.channel_perm].copy()
+                if getattr(self.model, "is_user_calibrated", False):
+                    raw_snapshot = self._raw_buffer.copy()
+                else:
+                    raw_snapshot = self._raw_buffer[self.channel_perm].copy()
             else:
                 window_snapshot = self._filtered_buffer.copy()
 

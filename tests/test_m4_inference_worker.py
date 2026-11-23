@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -255,3 +256,52 @@ def test_worker_invalid_input_and_channel_calibration(loaded_model: Model, ring_
     assert summary["extensor_pod"] == 3
     assert summary["flexor_pod"] == 7
     assert worker.is_calibrated
+
+
+def test_waveformer_6class_user_calibration_and_roundtrip(tmp_path: Path) -> None:
+    """Verify 6-class WaveFormer user calibration adapts rotation/scaling and saves/reloads cleanly."""
+    rng = np.random.default_rng(7)
+    t_ax = np.arange(360, dtype=np.float32) / 200.0
+
+    def _make_seg(ch_amps: list[float]) -> np.ndarray:
+        seg = rng.normal(0.0, 0.8, size=(8, 360)).astype(np.float32)
+        for ch, amp in enumerate(ch_amps):
+            seg[ch] += amp * np.sin(2.0 * np.pi * (35.0 + 4.0 * ch) * t_ax)
+        return seg
+
+    class_segments = {
+        0: _make_seg([8.0, 4.0, 1.5, 1.5, 1.5, 2.0, 2.0, 5.0]),
+        1: _make_seg([36.0, 14.0, 4.0, 4.0, 5.0, 12.0, 6.0, 24.0]),
+        2: _make_seg([14.0, 16.0, 7.0, 14.0, 19.0, 11.0, 22.0, 22.0]),
+        3: _make_seg([12.0, 18.0, 6.0, 8.0, 12.0, 24.0, 26.0, 14.0]),
+        4: _make_seg([38.0, 10.0, 3.0, 4.0, 5.0, 8.0, 6.0, 28.0]),
+        5: _make_seg([28.0, 12.0, 5.0, 8.0, 14.0, 10.0, 12.0, 18.0]),
+    }
+
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    model = Model(channels=8, targets=15, num_classes=6, window_size=200).to(dev)
+    rb = EMGRingBuffer(capacity=1000, channels=8)
+    worker = StreamingInferenceWorker(ring_buffer=rb, model=model, device=dev)
+
+    calib_file = tmp_path / "waveformer_calibration.json"
+    info = worker.calibrate_guided_6class(class_segments, save_path=calib_file)
+    assert model.is_user_calibrated
+    assert calib_file.is_file()
+    assert len(info["channel_perm"]) == 8
+    assert info["calibrated_classes"] == [0, 1, 2, 3, 4, 5]
+
+    worker.reset()
+    rest_seg = class_segments[0]
+    for s in range(0, 220, 20):
+        res_r = worker.step(raw_chunk=rest_seg[:, s : s + 20], transmit=False)
+    assert res_r.intent_id == 0
+
+    fist_seg = class_segments[2]
+    for s in range(0, 260, 20):
+        res_f = worker.step(raw_chunk=fist_seg[:, s : s + 20], transmit=False)
+    assert res_f.intent_id == 2
+
+    model2 = Model(channels=8, targets=15, num_classes=6, window_size=200).to(dev)
+    assert model2.load_calibration(calib_file)
+    assert model2.is_user_calibrated
+    assert model2.calib_prototypes is not None and model2.calib_prototypes.shape[0] == 6

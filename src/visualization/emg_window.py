@@ -125,6 +125,17 @@ class EMGVisualizerApp:
         self.calib_rms_samples: list[np.ndarray] = []
         self.calib_open_raw: list[np.ndarray] = []
         self.calib_fist_raw: list[np.ndarray] = []
+        self.calib_class_raw: dict[int, np.ndarray] = {}
+        self.calib_phase_duration_s: float = 2.5
+        self.calib_capture_delay_s: float = 0.7
+        self._calib_phases_6: list[tuple[int, str, str, str, str]] = [
+            (0, "RELAX HAND AT REST", "Keep forearm and fingers completely relaxed", "#252535", "#00e676"),
+            (1, "EXTEND HAND OPEN WIDE", "Spread & extend all fingers wide open", "#3a2a00", "#ffd600"),
+            (2, "MAKE A TIGHT FIST", "Close all fingers into a firm fist", "#4a1a00", "#ff9100"),
+            (3, "FLEX WRIST INWARD (WAVE-IN)", "Bend wrist inward toward palm", "#1a2a4a", "#00e5ff"),
+            (4, "EXTEND WRIST OUTWARD (WAVE-OUT)", "Bend wrist backward/outward", "#2a1a4a", "#d580ff"),
+            (5, "PINCH THUMB & INDEX", "Pinch thumb and index finger together", "#3a1a30", "#ff80ab"),
+        ]
 
         # Rolling history buffers for plotting
         n_samples = int(self.time_window * self.fs)
@@ -184,6 +195,22 @@ class EMGVisualizerApp:
                 logger.warning("Failed to load weights from %s: %s", path, exc)
         else:
             logger.warning("No checkpoint found at %s. Using initialized weights.", path)
+        self.model_weights_path = path
+
+        if hasattr(self.model, "load_calibration"):
+            is_mock_client = bool(getattr(self.client, "is_mock", False))
+            data_src = getattr(self.client, "data_path", None)
+            is_user_recording = data_src is not None and (
+                "myo_intrasubject" in str(data_src).lower() or "session_" in str(data_src).lower()
+            )
+            if not is_mock_client or is_user_recording:
+                calib_cand = path.parent / "waveformer_calibration.json"
+                if not calib_cand.is_file():
+                    calib_cand = (
+                        Path(__file__).resolve().parent.parent.parent / "models" / "waveformer_calibration.json"
+                    )
+                if calib_cand.is_file() and self.model.load_calibration(calib_cand):
+                    logger.info("Loaded user WaveFormer calibration from %s", calib_cand)
 
         self.model.eval()
 
@@ -776,7 +803,7 @@ class EMGVisualizerApp:
         self._on_filter_changed()
 
     def start_calibration(self) -> None:
-        """Initiate 4-second interactive kinematic and gain calibration."""
+        """Initiate interactive 6-class (WaveFormer) or 2-phase (legacy) calibration."""
         if self.is_calibrating:
             return
         self.is_calibrating = True
@@ -787,17 +814,56 @@ class EMGVisualizerApp:
         self.calib_rms_samples.clear()
         self.calib_open_raw.clear()
         self.calib_fist_raw.clear()
+        self.calib_class_raw.clear()
         self.calib_btn.configure(text="⏳ Calibrating...", bg="#4a3a00")
+        is_wf = bool(self.worker is not None and getattr(self.worker.model, "is_waveformer", False))
         if self.worker is not None and hasattr(self.worker, "_notify_mujoco_status"):
-            self.worker._notify_mujoco_status(
-                1, "CALIB (1/2): EXTEND HAND OPEN FLAT (2.0s)", "Extend fingers wide open"
-            )
-        logger.info("Interactive calibration initiated.")
+            if is_wf:
+                self.worker._notify_mujoco_status(1, "PREPARE (1/6): RELAX HAND AT REST", "Keep fingers relaxed")
+            else:
+                self.worker._notify_mujoco_status(
+                    1, "CALIB (1/2): EXTEND HAND OPEN FLAT (2.0s)", "Extend fingers wide open"
+                )
+        logger.info("Interactive %s calibration initiated.", "6-class WaveFormer" if is_wf else "2-phase")
+
+    def _capture_calib_phase(self, phase_1idx: int) -> None:
+        """Capture contiguous 1.8 s held posture sEMG segment at completion of calibration phase."""
+        if phase_1idx < 1 or phase_1idx > len(self._calib_phases_6):
+            return
+        cls_id = self._calib_phases_6[phase_1idx - 1][0]
+        buf_len = len(self.client.ring_buffer)
+        if buf_len < 10:
+            return
+        take_n = min(buf_len, int(round(1.8 * self.fs)))
+        try:
+            seg, _ = self.client.ring_buffer.get_latest(take_n)
+            self.calib_class_raw[cls_id] = seg.astype(np.float32, copy=True)
+        except Exception as exc:
+            logger.debug("Calibration segment capture failed for phase %d: %s", phase_1idx, exc)
 
     def _finish_calibration(self) -> None:
-        """Compute personal dynamic range bounds, pod alignment, and 3-band channel scale."""
+        """Fit and persist 6-class WaveFormer calibration (or legacy empirical bounds)."""
         self.is_calibrating = False
         self.calib_btn.configure(text="🎯 Calibrate (C)", bg="#2a2a38")
+
+        if self.worker is not None and getattr(self.worker.model, "is_waveformer", False) and self.calib_class_raw:
+            save_path = (
+                getattr(self, "model_weights_path", Path("models/best_model.pt")).parent
+                / "waveformer_calibration.json"
+            )
+            try:
+                info = self.worker.calibrate_guided_6class(self.calib_class_raw, save_path=save_path)
+                ext_p = info.get("extensor_pod", 1)
+                flex_p = info.get("flexor_pod", 5)
+                done_msg = f"6-CLASS CALIBRATED & SAVED! (Ext: P{ext_p} | Flex: P{flex_p})"
+                logger.info("6-class WaveFormer calibration saved to %s (%s)", save_path, info)
+                self.status_var.set(done_msg)
+                self.status_lbl.configure(bg="#003820", fg="#00e676")
+                if hasattr(self.worker, "_notify_mujoco_status"):
+                    self.worker._notify_mujoco_status(3, done_msg, "6-class prototypes & pod rotation updated")
+                return
+            except Exception as exc:
+                logger.warning("6-class WaveFormer calibration failed: %s", exc)
 
         if self.calib_open_angles and self.calib_fist_angles and self.worker is not None:
             # 1. Calibrate 3-band pod rotation (extensor vs flexor alignment) and channel_std
@@ -897,10 +963,11 @@ class EMGVisualizerApp:
         is_conn = getattr(self.client, "is_connected", False)
 
         if is_conn:
+            calib_tag = " [Calibrated]" if getattr(self.model, "is_user_calibrated", False) else " [Press C to Calib]"
             if is_shared:
-                self.status_var.set("CONNECTED: MYO BLE (SHARED)")
+                self.status_var.set(f"CONNECTED: MYO BLE (SHARED){calib_tag}")
             else:
-                self.status_var.set("CONNECTED: MYO BLE")
+                self.status_var.set(f"CONNECTED: MYO BLE{calib_tag}")
             self.status_lbl.configure(bg="#003820", fg="#00e676")
         elif is_shared:
             self.status_var.set("SHARED HUB: SCANNING MYO...")
@@ -987,33 +1054,51 @@ class EMGVisualizerApp:
         # Handle interactive calibration phase progression
         if self.is_calibrating:
             elapsed = time.perf_counter() - self.calib_start_time
-            raw_win = samples[:, -rms_window:]
-            if elapsed < 2.0:
-                self.calib_phase = 1
-                rem = max(0.0, 2.0 - elapsed)
-                msg = f"CALIB (1/2): EXTEND HAND OPEN FLAT ({rem:3.1f}s)"
-                self.status_var.set(msg)
-                self.status_lbl.configure(bg="#3a2a00", fg="#ffd600")
-                if latest_angles is not None:
-                    self.calib_open_angles.append(latest_angles.copy())
-                self.calib_rms_samples.append(rms_vals.copy())
-                self.calib_open_raw.append(raw_win.copy())
-                if self.worker is not None and hasattr(self.worker, "_notify_mujoco_status"):
-                    self.worker._notify_mujoco_status(1, msg, "Extend fingers wide open")
-            elif elapsed < 4.0:
-                self.calib_phase = 2
-                rem = max(0.0, 4.0 - elapsed)
-                msg = f"CALIB (2/2): MAKE A TIGHT FIST ({rem:3.1f}s)"
-                self.status_var.set(msg)
-                self.status_lbl.configure(bg="#4a1a00", fg="#ff9100")
-                if latest_angles is not None:
-                    self.calib_fist_angles.append(latest_angles.copy())
-                self.calib_rms_samples.append(rms_vals.copy())
-                self.calib_fist_raw.append(raw_win.copy())
-                if self.worker is not None and hasattr(self.worker, "_notify_mujoco_status"):
-                    self.worker._notify_mujoco_status(2, msg, "Close hand into a firm fist")
+            if self.worker is not None and getattr(self.worker.model, "is_waveformer", False):
+                phase_dur = self.calib_phase_duration_s
+                n_phases = len(self._calib_phases_6)
+                cur_idx = int(elapsed // phase_dur)
+                if cur_idx + 1 > self.calib_phase and 1 <= self.calib_phase <= n_phases:
+                    self._capture_calib_phase(self.calib_phase)
+                if cur_idx < n_phases:
+                    self.calib_phase = cur_idx + 1
+                    local_t = elapsed - cur_idx * phase_dur
+                    rem = max(0.0, phase_dur - local_t)
+                    _, prompt, _, bg_c, fg_c = self._calib_phases_6[cur_idx]
+                    prefix = "CALIB" if local_t >= self.calib_capture_delay_s else "PREPARE"
+                    msg = f"{prefix} ({cur_idx + 1}/{n_phases}): {prompt} ({rem:3.1f}s)"
+                    self.status_var.set(msg)
+                    self.status_lbl.configure(bg=bg_c, fg=fg_c)
+                else:
+                    self._finish_calibration()
             else:
-                self._finish_calibration()
+                raw_win = samples[:, -rms_window:]
+                if elapsed < 2.0:
+                    self.calib_phase = 1
+                    rem = max(0.0, 2.0 - elapsed)
+                    msg = f"CALIB (1/2): EXTEND HAND OPEN FLAT ({rem:3.1f}s)"
+                    self.status_var.set(msg)
+                    self.status_lbl.configure(bg="#3a2a00", fg="#ffd600")
+                    if latest_angles is not None:
+                        self.calib_open_angles.append(latest_angles.copy())
+                    self.calib_rms_samples.append(rms_vals.copy())
+                    self.calib_open_raw.append(raw_win.copy())
+                    if self.worker is not None and hasattr(self.worker, "_notify_mujoco_status"):
+                        self.worker._notify_mujoco_status(1, msg, "Extend fingers wide open")
+                elif elapsed < 4.0:
+                    self.calib_phase = 2
+                    rem = max(0.0, 4.0 - elapsed)
+                    msg = f"CALIB (2/2): MAKE A TIGHT FIST ({rem:3.1f}s)"
+                    self.status_var.set(msg)
+                    self.status_lbl.configure(bg="#4a1a00", fg="#ff9100")
+                    if latest_angles is not None:
+                        self.calib_fist_angles.append(latest_angles.copy())
+                    self.calib_rms_samples.append(rms_vals.copy())
+                    self.calib_fist_raw.append(raw_win.copy())
+                    if self.worker is not None and hasattr(self.worker, "_notify_mujoco_status"):
+                        self.worker._notify_mujoco_status(2, msg, "Close hand into a firm fist")
+                else:
+                    self._finish_calibration()
 
         if latest_angles is not None and len(latest_angles) == 15:
             # Shift angle history rolling buffer
