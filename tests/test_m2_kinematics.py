@@ -483,8 +483,9 @@ def test_reactemg_intent_pose_mapper_6class() -> None:
 
     angles_pinch = intent_to_angles("Pinch")
     assert angles_pinch.shape == (15,)
-    # Pinch flexes thumb & index (< 120 deg) while keeping middle/ring/pinky extended (>= 170 deg)
-    assert np.mean(angles_pinch[:6]) < 110.0
+    # Pinch opposes thumb & flexes index for tip-to-tip contact while keeping middle/ring/pinky extended (>= 170 deg)
+    assert np.mean(angles_pinch[:6]) < 150.0
+    assert angles_pinch[0] < 125.0 and angles_pinch[4] < 105.0
     assert np.min(angles_pinch[6:]) >= 170.0
 
     mapper = IntentPoseMapper(transition_alpha=0.5)
