@@ -33,7 +33,7 @@ def test_worker_initialization_defaults_and_buffers(loaded_model: Model, ring_bu
     worker = StreamingInferenceWorker(ring_buffer=ring_buffer, model=loaded_model)
 
     assert worker.channels == 8
-    assert worker.window_size == 600
+    assert worker.window_size == 200
     assert worker.step_size == 20
     assert worker.fs == 200
     assert worker.cadence_hz == 10.0
@@ -44,8 +44,8 @@ def test_worker_initialization_defaults_and_buffers(loaded_model: Model, ring_bu
     assert worker.latest_controls is None
     assert not worker.is_alive()
 
-    assert worker.raw_buffer.shape == (8, 600)
-    assert worker.filtered_buffer.shape == (8, 600)
+    assert worker.raw_buffer.shape == (8, 200)
+    assert worker.filtered_buffer.shape == (8, 200)
     assert np.all(worker.raw_buffer == 0.0)
     assert np.all(worker.filtered_buffer == 0.0)
 
@@ -211,10 +211,10 @@ def test_end_to_end_streaming_mock_streamer_and_udp(loaded_model: Model, ring_bu
 
 def test_worker_warmup_and_reset(loaded_model: Model, ring_buffer: EMGRingBuffer) -> None:
     worker = StreamingInferenceWorker(ring_buffer=ring_buffer, model=loaded_model)
-    data = np.random.randn(8, 600).astype(np.float32)
+    data = np.random.randn(8, 200).astype(np.float32)
     worker.warmup(initial_emg=data)
     assert worker.is_warmed_up
-    assert worker.steps_completed == 30
+    assert worker.steps_completed == 10
 
     worker.reset()
     assert worker.steps_completed == 0
@@ -222,7 +222,7 @@ def test_worker_warmup_and_reset(loaded_model: Model, ring_buffer: EMGRingBuffer
     assert np.all(worker.raw_buffer == 0.0)
 
 
-def test_worker_reactemg_intent_and_lookahead_step(loaded_model: Model, ring_buffer: EMGRingBuffer) -> None:
+def test_worker_waveformer_intent_step(loaded_model: Model, ring_buffer: EMGRingBuffer) -> None:
     worker = StreamingInferenceWorker(ring_buffer=ring_buffer, model=loaded_model)
     chunk = np.random.randn(8, 20).astype(np.float32)
     res = worker.step(raw_chunk=chunk, transmit=False)

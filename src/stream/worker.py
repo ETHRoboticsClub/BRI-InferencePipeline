@@ -17,7 +17,7 @@ import yaml
 
 from src.kinematics.mapping import map_angles_to_controls
 from src.kinematics.udp_sender import UDPSender
-from src.model.model import Model
+from src.model.model import Model, build_model_from_config
 from src.preprocess import Preprocess
 from src.stream.ring_buffer import EMGRingBuffer
 
@@ -33,17 +33,21 @@ def _load_default_params(path: pathlib.Path = DEFAULT_PARAMS_PATH) -> dict[str, 
             if isinstance(data, dict):
                 return data
     return {
-        "preprocessing": {"fs": 200, "bandpass": [15, 95], "notch": 50, "channels": 8},
-        "windowing": {"window_size": 1040, "sub_window": 60, "step": 20, "queue_len": 50},
+        "preprocessing": {"mode": "waveformer", "fs": 200, "bandpass": [15, 95], "notch": 50, "channels": 8},
+        "windowing": {"window_size": 200, "sub_window": 200, "step": 20, "queue_len": 1, "total_window": 200},
         "socket": {"host": "127.0.0.1", "port": 5005},
         "model": {
+            "arch": "waveformer",
             "channels": 8,
             "targets": 15,
-            "length": 50,
-            "activation": "relu",
-            "hidden": 64,
-            "downsample": 1,
-            "ssm_speed": 4,
+            "num_classes": 6,
+            "window_size": 200,
+            "patch_size": [1, 20],
+            "embed_dim": 256,
+            "depth": 6,
+            "num_heads": 8,
+            "mlp_ratio": 2.0,
+            "wt_levels": 3,
         },
     }
 
@@ -206,13 +210,12 @@ class StreamingInferenceWorker:
         self.params = params if params is not None else _load_default_params()
         prep_cfg = self.params.get("preprocessing", {})
         win_cfg = self.params.get("windowing", {})
-        model_cfg = self.params.get("model", {})
 
         self.fs = int(fs if fs is not None else prep_cfg.get("fs", 200))
         self.channels = int(prep_cfg.get("channels", 8))
-        self.sub_window = int(sub_window if sub_window is not None else win_cfg.get("sub_window", 60))
+        self.sub_window = int(sub_window if sub_window is not None else win_cfg.get("sub_window", 200))
         self.step_size = int(step if step is not None else win_cfg.get("step", 20))
-        self.queue_len = int(queue_len if queue_len is not None else win_cfg.get("queue_len", 10))
+        self.queue_len = int(queue_len if queue_len is not None else win_cfg.get("queue_len", 1))
         default_win = self.sub_window + (self.queue_len - 1) * self.step_size
         self.window_size = int(window_size if window_size is not None else win_cfg.get("window_size", default_win))
 
@@ -253,39 +256,30 @@ class StreamingInferenceWorker:
         if model is not None:
             self.model = model
         else:
-            win_cfg = self.params.get("windowing", {}) if isinstance(self.params, dict) else {}
-            prep_cfg = self.params.get("preprocessing", {}) if isinstance(self.params, dict) else {}
-            intent_cfg = self.params.get("intent_control", {}) if isinstance(self.params, dict) else {}
-            self.model = Model(
-                channels=self.channels,
-                targets=int(model_cfg.get("targets", 15)),
-                window_size=self.window_size,
-                num_classes=int(model_cfg.get("num_classes", 6)),
-                embedding_dim=int(model_cfg.get("embedding_dim", 128)),
-                nhead=int(model_cfg.get("nhead", 4)),
-                num_layers=int(model_cfg.get("num_layers", 2)),
-                dropout=float(model_cfg.get("dropout", 0.15)),
-                activation=str(model_cfg.get("activation", "gelu")),
-                embedding_method=str(model_cfg.get("embedding_method", "linear_projection")),
-                mask_alignment=str(model_cfg.get("mask_alignment", "aligned")),
-                share_pe=bool(model_cfg.get("share_pe", True)),
-                use_input_layernorm=bool(model_cfg.get("use_input_layernorm", True)),
-                lookahead=int(win_cfg.get("lookahead", 50)),
-                step_size=int(win_cfg.get("step", self.step_size)),
-                inference_stride=win_cfg.get("inference_stride"),
-                maj_vote_range=str(win_cfg.get("maj_vote_range", "future")),
-                likelihood_format=str(win_cfg.get("likelihood_format", "probs")),
-                weight_max_factor=float(win_cfg.get("weight_max_factor", 1.5)),
-                weighting_method=str(win_cfg.get("weighting_method", "linear")),
-                transition_alpha=float(intent_cfg.get("transition_alpha", 0.35)),
-                median_filter_size=int(prep_cfg.get("median_filter_size", 3)),
-                medfilt_order=str(prep_cfg.get("medfilt_order", "before_rec")),
-                scale_divisor=float(prep_cfg.get("scale_divisor", 128.0)),
-                hand_choice=str(prep_cfg.get("hand_choice", "right")),
-                params=self.params,
-            )
+            if isinstance(self.params, dict) and str(
+                self.params.get("model", {}).get("arch", "waveformer")
+            ).lower() in (
+                "waveformer",
+                "reactemg",
+            ):
+                resolved_params = dict(self.params)
+                resolved_win = dict(resolved_params.get("windowing", {}))
+                resolved_win["total_window"] = self.window_size
+                resolved_win["window_size"] = self.window_size
+                resolved_win["step"] = self.step_size
+                resolved_params["windowing"] = resolved_win
+                self.model = build_model_from_config(resolved_params)
+            else:
+                self.model = Model(channels=self.channels, window_size=self.window_size, params=self.params)
         self.model.to(self.device)
         self.model.eval()
+        if hasattr(self.model, "predict_intent_step"):
+            with torch.no_grad():
+                self.model.predict_intent_step(
+                    np.zeros((self.channels, self.window_size), dtype=np.float32)
+                )
+            if hasattr(self.model, "reset"):
+                self.model.reset()
         self._latest_intent_id: int = 0
         self._latest_intent_name: str = "Relax"
         self._latest_class_probs: np.ndarray | None = None

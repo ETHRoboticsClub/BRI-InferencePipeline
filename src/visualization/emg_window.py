@@ -35,7 +35,7 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 
 from src.kinematics.udp_sender import UDPSender
-from src.model.model import Model
+from src.model.model import build_model_from_config
 from src.preprocess import Preprocess
 from src.stream.ble_myo import BleMyoClient
 from src.stream.worker import StreamingInferenceWorker
@@ -164,43 +164,11 @@ class EMGVisualizerApp:
         self.root.after(50, self._update_loop)
 
     def _init_inference_engine(self, model_path: str | Path | None) -> None:
-        """Load pretrained ReactEMG classifier model and initialize streaming worker."""
+        """Load pretrained WaveFormer/ReactEMG classifier model and initialize streaming worker."""
         from src.stream.worker import _load_default_params
 
         cfg = _load_default_params()
-        prep_cfg = cfg.get("preprocessing", {})
-        win_cfg = cfg.get("windowing", {})
-        model_cfg = cfg.get("model", {})
-        intent_cfg = cfg.get("intent_control", {})
-
-        self.model = Model(
-            channels=int(prep_cfg.get("channels", 8)),
-            targets=int(model_cfg.get("targets", 15)),
-            window_size=int(win_cfg.get("total_window", model_cfg.get("window_size", 600))),
-            num_classes=int(model_cfg.get("num_classes", 6)),
-            embedding_dim=int(model_cfg.get("embedding_dim", 128)),
-            nhead=int(model_cfg.get("nhead", 4)),
-            num_layers=int(model_cfg.get("num_layers", 2)),
-            dropout=float(model_cfg.get("dropout", 0.15)),
-            activation=str(model_cfg.get("activation", "gelu")),
-            embedding_method=str(model_cfg.get("embedding_method", "linear_projection")),
-            mask_alignment=str(model_cfg.get("mask_alignment", "aligned")),
-            share_pe=bool(model_cfg.get("share_pe", True)),
-            use_input_layernorm=bool(model_cfg.get("use_input_layernorm", True)),
-            lookahead=int(win_cfg.get("lookahead", 50)),
-            step_size=int(win_cfg.get("step", 20)),
-            inference_stride=win_cfg.get("inference_stride"),
-            maj_vote_range=str(win_cfg.get("maj_vote_range", "future")),
-            likelihood_format=str(win_cfg.get("likelihood_format", "probs")),
-            weight_max_factor=float(win_cfg.get("weight_max_factor", 1.5)),
-            weighting_method=str(win_cfg.get("weighting_method", "linear")),
-            transition_alpha=float(intent_cfg.get("transition_alpha", 0.35)),
-            median_filter_size=int(prep_cfg.get("median_filter_size", 3)),
-            medfilt_order=str(prep_cfg.get("medfilt_order", "before_rec")),
-            scale_divisor=float(prep_cfg.get("scale_divisor", 128.0)),
-            hand_choice=str(prep_cfg.get("hand_choice", "right")),
-            params=cfg,
-        )
+        self.model = build_model_from_config(cfg)
         if model_path:
             path = Path(model_path)
         else:
@@ -211,7 +179,7 @@ class EMGVisualizerApp:
         if path.is_file():
             try:
                 self.model.load_pretrained_weights(path, map_location="cpu")
-                logger.info("Loaded ReactEMG weights from %s", path)
+                logger.info("Loaded WaveFormer weights from %s", path)
             except Exception as exc:
                 logger.warning("Failed to load weights from %s: %s", path, exc)
         else:
@@ -284,7 +252,7 @@ class EMGVisualizerApp:
 
         sub_lbl = ttk.Label(
             title_box,
-            text="8-Channel sEMG • TRR 15-DOF Kinematics • MuJoCo UDP Bridge",
+            text="8-Channel sEMG • WaveFormer 6-Class • MuJoCo UDP Bridge",
             style="SubHeader.TLabel",
         )
         sub_lbl.pack(anchor=tk.W)

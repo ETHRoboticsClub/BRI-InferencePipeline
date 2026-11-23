@@ -97,9 +97,7 @@ class Any2Any_Model(nn.Module):
         if self.embedding_method != "linear_projection":
             raise ValueError(f"Unsupported embedding_method: {self.embedding_method!r}")
 
-        self.emg_embedding = nn.Conv1d(
-            in_channels=self.channels, out_channels=self.embedding_dim, kernel_size=1
-        )
+        self.emg_embedding = nn.Conv1d(in_channels=self.channels, out_channels=self.embedding_dim, kernel_size=1)
         self.linear_projection_learnable_mask = nn.Parameter(torch.empty(1, self.embedding_dim, 1))
         nn.init.uniform_(self.linear_projection_learnable_mask, a=-0.02, b=0.02)
         self.emg_output_projection = nn.Conv1d(
@@ -111,11 +109,15 @@ class Any2Any_Model(nn.Module):
             self.action_output_projection = nn.Linear(self.embedding_dim, self.action_vocab_size)
         elif self.output_reduction_method == "pooling":
             if self.chunk_size <= 0 or self.window_size % self.chunk_size != 0:
-                raise ValueError(f"window_size ({self.window_size}) must be divisible by chunk_size ({self.chunk_size})")
+                raise ValueError(
+                    f"window_size ({self.window_size}) must be divisible by chunk_size ({self.chunk_size})"
+                )
             self.action_output_projection = nn.Linear(self.embedding_dim, self.action_vocab_size)
         elif self.output_reduction_method == "learned":
             if self.chunk_size <= 0 or self.window_size % self.chunk_size != 0:
-                raise ValueError(f"window_size ({self.window_size}) must be divisible by chunk_size ({self.chunk_size})")
+                raise ValueError(
+                    f"window_size ({self.window_size}) must be divisible by chunk_size ({self.chunk_size})"
+                )
             self.chunk_aggregator = nn.Linear(self.embedding_dim * self.chunk_size, self.embedding_dim)
             self.action_output_projection = nn.Linear(self.embedding_dim, self.action_vocab_size)
         else:
@@ -131,9 +133,7 @@ class Any2Any_Model(nn.Module):
         x = x.view(batch_size, seq_len // chunk_size, chunk_size, dim)
         return x.mean(dim=2)
 
-    def _reduce_sequence_by_learned(
-        self, x: torch.Tensor, chunk_size: int, aggregator: nn.Linear
-    ) -> torch.Tensor:
+    def _reduce_sequence_by_learned(self, x: torch.Tensor, chunk_size: int, aggregator: nn.Linear) -> torch.Tensor:
         batch_size, seq_len, dim = x.shape
         x = x.view(batch_size, seq_len // chunk_size, chunk_size * dim)
         return aggregator(x)
@@ -208,7 +208,9 @@ class Any2Any_Model(nn.Module):
         if self.output_reduction_method == "none":
             action_output = self.action_output_projection(action_encoded)
         elif self.output_reduction_method == "pooling":
-            action_output = self.action_output_projection(self._reduce_sequence_by_pooling(action_encoded, self.chunk_size))
+            action_output = self.action_output_projection(
+                self._reduce_sequence_by_pooling(action_encoded, self.chunk_size)
+            )
         else:
             action_output = self.action_output_projection(
                 self._reduce_sequence_by_learned(action_encoded, self.chunk_size, self.chunk_aggregator)
@@ -296,10 +298,12 @@ class LookaheadLogitAggregator:
         and averaged by total weighted row count ``sum(relevant_chunk.shape[0] * w_i)``.
         """
         arr = np.asarray(logits_wc, dtype=np.float32)
-        if arr.ndim != 2 or arr.shape[0] != self.window_size or arr.shape[1] not in (self.num_classes, self.num_classes + 1):
-            raise ValueError(
-                f"Expected logits shape ({self.window_size}, {self.num_classes}[+1]), got {arr.shape}"
-            )
+        if (
+            arr.ndim != 2
+            or arr.shape[0] != self.window_size
+            or arr.shape[1] not in (self.num_classes, self.num_classes + 1)
+        ):
+            raise ValueError(f"Expected logits shape ({self.window_size}, {self.num_classes}[+1]), got {arr.shape}")
 
         if window_end_index is not None:
             end_t = int(window_end_index)
@@ -352,9 +356,7 @@ class LookaheadLogitAggregator:
                 if self.lookahead == 0:
                     w = 1.0
                 elif self.weighting_method in ("linear", "weighted"):
-                    w = 1.0 + (float(self.weight_max_factor) - 1.0) * (
-                        float(future_distance) / float(self.lookahead)
-                    )
+                    w = 1.0 + (float(self.weight_max_factor) - 1.0) * (float(future_distance) / float(self.lookahead))
                 else:
                     w = 1.0
 
@@ -463,9 +465,7 @@ class ReactEMGClassifier(BaseEMGModel):
 
         self.last_intent_id: int = 0
         self.last_intent_name: str = self.class_names[0]
-        self.last_class_probs: np.ndarray = np.full(
-            self.num_classes, 1.0 / max(1, self.num_classes), dtype=np.float32
-        )
+        self.last_class_probs: np.ndarray = np.full(self.num_classes, 1.0 / max(1, self.num_classes), dtype=np.float32)
         self._history_capacity: int = self.window_size + max(int(lookahead), 64)
         self._emg_history: np.ndarray = np.zeros((0, self.channels), dtype=np.float32)
         self._history_total_samples: int = 0
@@ -552,8 +552,10 @@ class ReactEMGClassifier(BaseEMGModel):
 
         if window_end_index is not None:
             end_idx = int(window_end_index)
-            delta = (end_idx - self._last_end_index) if self._last_end_index >= 0 else min(
-                end_idx + 1, int(step_increment) if step_increment is not None else raw_tc.shape[0]
+            delta = (
+                (end_idx - self._last_end_index)
+                if self._last_end_index >= 0
+                else min(end_idx + 1, int(step_increment) if step_increment is not None else raw_tc.shape[0])
             )
             delta = max(1, min(delta, raw_tc.shape[0]))
             if delta > 0:
@@ -572,7 +574,11 @@ class ReactEMGClassifier(BaseEMGModel):
                 first_new_end = end_idx - delta + 1
                 # Include dense strided windows inside (end_idx - delta, end_idx], always ending on end_idx
                 offsets_from_end = list(range(0, delta, stride))
-                win_ends = sorted(end_idx - off for off in offsets_from_end if end_idx - off >= self.window_size - 1 and end_idx - off >= first_new_end)
+                win_ends = sorted(
+                    end_idx - off
+                    for off in offsets_from_end
+                    if end_idx - off >= self.window_size - 1 and end_idx - off >= first_new_end
+                )
                 if not win_ends or win_ends[-1] != end_idx:
                     win_ends.append(end_idx)
 
@@ -596,10 +602,7 @@ class ReactEMGClassifier(BaseEMGModel):
                 if batch_windows:
                     x_batch = torch.from_numpy(np.stack(batch_windows, axis=0)).to(device=dev, dtype=torch.float32)
                     logits_batch = (
-                        self.backbone.predict_action_logits(x_batch, include_mask_token=True)
-                        .detach()
-                        .cpu()
-                        .numpy()
+                        self.backbone.predict_action_logits(x_batch, include_mask_token=True).detach().cpu().numpy()
                     )
                     n_wins = len(valid_ends)
                     intent_id = self.last_intent_id
@@ -721,10 +724,7 @@ class ReactEMGClassifier(BaseEMGModel):
             raw_state = ckpt
 
         if isinstance(raw_state, dict):
-            cleaned = {
-                str(k).removeprefix("module.").removeprefix("backbone."): v
-                for k, v in raw_state.items()
-            }
+            cleaned = {str(k).removeprefix("module.").removeprefix("backbone."): v for k, v in raw_state.items()}
             # Allow loading directly into backbone (roamlab/reactemg format) or full wrapper
             self.backbone.load_state_dict(cleaned, strict=strict)
 

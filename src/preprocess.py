@@ -188,3 +188,59 @@ def _filter_reactemg_window(
 
 
 Preprocess.filter_reactemg_window = _filter_reactemg_window  # type: ignore[attr-defined]
+
+
+def preprocess_waveformer_window(
+    raw_window: np.ndarray,
+    scale_divisor: float = 128.0,
+    hand_choice: str = "right",
+    remove_dc: bool = True,
+) -> np.ndarray:
+    """Condition an un-bandpassed raw Myo sEMG window for WaveFormer inference.
+
+    Accepts ``(C, W)`` (InferencePipeline convention) or ``(W, C)`` (sequence convention),
+    applies optional left-hand electrode remapping, per-window DC mean centering, and signed
+    scaling ``/ scale_divisor`` (``128.0`` for int8 Myo raw units), returning ``(C, W)`` float32.
+    """
+    arr = np.asarray(raw_window, dtype=np.float32)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2D EMG window, got shape {arr.shape}")
+
+    if arr.shape[0] <= 16 and arr.shape[1] >= arr.shape[0]:
+        emg_tc = arr.T.copy()
+    else:
+        emg_tc = arr.copy()
+
+    choice = str(hand_choice).lower()
+    if choice == "left":
+        if emg_tc.shape[1] != len(LEFT_HAND_REMAP):
+            raise ValueError(f"Expected {len(LEFT_HAND_REMAP)} channels for left remap, got {emg_tc.shape[1]}")
+        emg_tc = emg_tc[:, LEFT_HAND_REMAP]
+    elif choice != "right":
+        raise ValueError(f"Unsupported hand_choice {hand_choice!r}; expected 'right' or 'left'")
+
+    if remove_dc:
+        emg_tc = emg_tc - np.mean(emg_tc, axis=0, keepdims=True)
+
+    emg_tc = (emg_tc / float(scale_divisor)).astype(np.float32, copy=False)
+    return emg_tc.T.astype(np.float32, copy=False)
+
+
+def _filter_waveformer_window(
+    self: "Preprocess",
+    raw_window: np.ndarray,
+    scale_divisor: float = 128.0,
+    hand_choice: str = "right",
+    remove_dc: bool = True,
+) -> np.ndarray:
+    """Instance convenience wrapper delegating to :func:`preprocess_waveformer_window`."""
+    _ = self
+    return preprocess_waveformer_window(
+        raw_window=raw_window,
+        scale_divisor=scale_divisor,
+        hand_choice=hand_choice,
+        remove_dc=remove_dc,
+    )
+
+
+Preprocess.filter_waveformer_window = _filter_waveformer_window  # type: ignore[attr-defined]

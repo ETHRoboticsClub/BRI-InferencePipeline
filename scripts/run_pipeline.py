@@ -25,7 +25,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.kinematics.udp_sender import UDPSender  # noqa: E402
-from src.model.model import Model  # noqa: E402
+from src.model.model import Model, build_model_from_config  # noqa: E402
 from src.preprocess import Preprocess  # noqa: E402
 from src.stream.ble_myo import BleMyoClient  # noqa: E402
 from src.stream.mock_myo import MockMyoStreamer  # noqa: E402
@@ -171,10 +171,10 @@ def load_config(config_path: pathlib.Path) -> dict[str, Any]:
         resolved_path,
     )
     return {
-        "preprocessing": {"fs": 200, "bandpass": [15, 95], "notch": 50, "channels": 8},
-        "windowing": {"sub_window": 60, "step": 20, "queue_len": 50},
+        "preprocessing": {"mode": "waveformer", "fs": 200, "bandpass": [15, 95], "notch": 50, "channels": 8},
+        "windowing": {"window_size": 200, "sub_window": 200, "step": 20, "queue_len": 1, "total_window": 200},
         "socket": {"host": "127.0.0.1", "port": 5005},
-        "model": {"channels": 8, "targets": 15, "hidden": 64},
+        "model": {"arch": "waveformer", "channels": 8, "targets": 15, "num_classes": 6, "window_size": 200},
     }
 
 
@@ -269,44 +269,19 @@ def run_pipeline(args: argparse.Namespace) -> int:
     channels = int(prep_cfg.get("channels", 8))
     bandpass = prep_cfg.get("bandpass", [15, 95])
     notch = float(prep_cfg.get("notch", 50.0))
-    sub_window = int(win_cfg.get("sub_window", 60))
+    sub_window = int(win_cfg.get("sub_window", 200))
     step = int(win_cfg.get("step", 20))
-    queue_len = int(win_cfg.get("queue_len", 50))
-    targets = int(model_cfg.get("targets", 15))
-    hidden = int(model_cfg.get("hidden", 64))
+    queue_len = int(win_cfg.get("queue_len", 1))
     length = int(model_cfg.get("length", queue_len))
-    window_size = int(win_cfg.get("total_window", sub_window + (length - 1) * step))
+    window_size = int(win_cfg.get("total_window", model_cfg.get("window_size", sub_window + (length - 1) * step)))
 
     # 2. Initialize Model and load weights
-    intent_cfg = config.get("intent_control", {})
-    model = Model(
-        channels=channels,
-        targets=targets,
-        window_size=window_size,
-        num_classes=int(model_cfg.get("num_classes", 6)),
-        embedding_dim=int(model_cfg.get("embedding_dim", 128)),
-        nhead=int(model_cfg.get("nhead", 4)),
-        num_layers=int(model_cfg.get("num_layers", 2)),
-        dropout=float(model_cfg.get("dropout", 0.15)),
-        activation=str(model_cfg.get("activation", "gelu")),
-        embedding_method=str(model_cfg.get("embedding_method", "linear_projection")),
-        mask_alignment=str(model_cfg.get("mask_alignment", "aligned")),
-        share_pe=bool(model_cfg.get("share_pe", True)),
-        use_input_layernorm=bool(model_cfg.get("use_input_layernorm", True)),
-        lookahead=int(win_cfg.get("lookahead", 50)),
-        step_size=step,
-        inference_stride=win_cfg.get("inference_stride"),
-        maj_vote_range=str(win_cfg.get("maj_vote_range", "future")),
-        likelihood_format=str(win_cfg.get("likelihood_format", "probs")),
-        weight_max_factor=float(win_cfg.get("weight_max_factor", 1.5)),
-        weighting_method=str(win_cfg.get("weighting_method", "linear")),
-        transition_alpha=float(intent_cfg.get("transition_alpha", 0.35)),
-        median_filter_size=int(prep_cfg.get("median_filter_size", 3)),
-        medfilt_order=str(prep_cfg.get("medfilt_order", "before_rec")),
-        scale_divisor=float(prep_cfg.get("scale_divisor", 128.0)),
-        hand_choice=str(prep_cfg.get("hand_choice", "right")),
-        params=config,
-    )
+    if str(model_cfg.get("arch", "waveformer")).lower() in ("waveformer", "reactemg"):
+        model = build_model_from_config(config)
+    else:
+        model = Model(
+            channels=channels, targets=int(model_cfg.get("targets", 15)), window_size=window_size, params=config
+        )
 
     weights_path = pathlib.Path(args.weights).resolve()
     if weights_path.is_file():
@@ -436,12 +411,11 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     latest_res = worker.latest_step_result
                     if latest_res is not None:
                         conf_pct = (
-                            float(np.max(latest_res.class_probs)) * 100.0
-                            if latest_res.class_probs is not None
-                            else 0.0
+                            float(np.max(latest_res.class_probs)) * 100.0 if latest_res.class_probs is not None else 0.0
                         )
                         logger.info(
-                            "[LAT] Step %5d | Intent: %-8s (%5.1f%%) | Comp: %5.2f ms | Trans: %5.2f ms | Mean: %5.2f ms",
+                            "[LAT] Step %5d | Intent: %-8s (%5.1f%%) | Comp: %5.2f ms | "
+                            "Trans: %5.2f ms | Mean: %5.2f ms",
                             current_step,
                             latest_res.intent_name,
                             conf_pct,

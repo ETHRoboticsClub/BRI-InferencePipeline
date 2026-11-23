@@ -6,58 +6,56 @@ ble:
   raw_mode: true                      # Raw unfiltered 8-channel int8 mode (0x01, 0x03, 0x03, 0x00, 0x00)
 
 preprocessing:
-  mode: "reactemg"        # "reactemg" (medfilt3 -> |x| / 128) vs legacy bandpass
+  mode: "waveformer"      # "waveformer" (signed bipolar / 128 + DC removal)
   fs: 200                 # Sampling rate (Hz)
-  bandpass: [15, 95]      # Retained for legacy SOS filter tests
+  bandpass: [15, 95]      # Retained for legacy SOS filter tests & HUD display toggle
   notch: 50               # Power-line notch filter center frequency (Hz)
   notch_q: 30             # Notch filter quality factor
   butter_order: 4         # Butterworth filter order
   channels: 8             # Number of EMG channels
-  median_filter_size: 3   # 1D temporal median filter kernel size
-  medfilt_order: "before_rec"
   scale_divisor: 128.0
   hand_choice: "right"    # "right" or "left"
+  remove_dc: true         # Per-window DC removal preserving contraction RMS
 
 normalization:
-  enabled: false          # ReactEMG divides rectified raw int8 EMG by 128.0
-  mode: "reactemg"
+  enabled: false          # WaveFormer operates directly on signed Myo int8 / 128.0
+  mode: "waveformer"
   buffer_seconds: 5.0
   fixed_scale: 35.0
   min_std: 1.0
 
 windowing:
-  window_size: 600        # 3.0 s context window at 200 Hz
-  sub_window: 600         # ReactEMG full context window
-  step: 20                # Emit stabilized intent every 20 samples (10 Hz hold period s=20)
-  queue_len: 1            # Single 600-sample transformer sequence
-  total_window: 600       # (queue_len - 1) * step + sub_window == 600
-  lookahead: 50           # Smoothed look-ahead horizon (0.25 s at 200 Hz)
-  inference_stride: null  # Auto: 2 on CUDA, 5 on CPU (or explicit integer stride)
-  maj_vote_range: "future"
-  likelihood_format: "probs"
-  weight_max_factor: 1.5
-  weighting_method: "linear"
+  window_size: 200        # 1.0 s sliding window at 200 Hz (WaveFormer 200 Hz Myo config)
+  sub_window: 200
+  step: 20                # Emit intent update every 20 samples (10 Hz cadence)
+  queue_len: 1
+  total_window: 200       # (queue_len - 1) * step + sub_window == 200
+  lookahead: 0            # Zero look-ahead latency (causal real-time classification)
 
 socket:
   host: "127.0.0.1"
   port: 5005
 
 model:
-  arch: "reactemg"
+  arch: "waveformer"
   channels: 8
   targets: 15
   num_classes: 6
-  window_size: 600
+  input_channels: 1
+  window_size: 200
+  patch_size: [1, 20]
   length: 1
-  embedding_dim: 128
-  nhead: 4
-  num_layers: 2
-  dropout: 0.15
-  activation: "gelu"
-  embedding_method: "linear_projection"
-  mask_alignment: "aligned"
-  share_pe: true
-  use_input_layernorm: true
+  embed_dim: 256
+  depth: 6
+  num_heads: 8
+  mlp_ratio: 2.0
+  wt_levels: 3
+  wt_type: "db1"
+  wt_kernel_size: 3
+  highfreq_dropout: 0.1
+  dropout: 0.1
+  drop_path: 0.1
+  prob_ema_alpha: 0.55    # Smooth causal EMA over consecutive 10 Hz probability vectors
   weights_path: "models/best_model.pt"
 
 intent_control:
@@ -81,7 +79,7 @@ intent_control:
 kinematics:
   hand_side: "right"
   mode: "linear"          # Default canonical mode for direct degree angles [70°-180°]
-  streaming_mode: "linear" # Mode used by StreamingInferenceWorker for TRR neural predictions [linear direct mapping]
+  streaming_mode: "linear" # Mode used by StreamingInferenceWorker for neural predictions [linear direct mapping]
   smoothing_alpha: 0.35   # Low-pass EMA smoothing filter on UDP controls (eliminates 0/1 snapping)
   headroom: 1.35          # Dynamic range expansion factor for smooth proportional analog response
   curve: "smooth"         # "smooth" (Hermite cubic S-curve) or "proportional" (linear)

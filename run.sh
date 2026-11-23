@@ -50,7 +50,7 @@ sleep 2
 open_browser
 
 if [ $# -eq 0 ]; then
-    echo "Launching ReactEMG live monitor HUD and BLE inference controller..."
+    echo "Launching WaveFormer live monitor HUD and BLE inference controller..."
     "$PYTHON" scripts/view_emg.py --mode ble --no-udp &
     VIS_PID=$!
     "$PYTHON" scripts/run_pipeline.py --mode ble --log-latency
