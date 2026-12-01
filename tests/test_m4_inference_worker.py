@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -33,7 +34,7 @@ def test_worker_initialization_defaults_and_buffers(loaded_model: Model, ring_bu
     worker = StreamingInferenceWorker(ring_buffer=ring_buffer, model=loaded_model)
 
     assert worker.channels == 8
-    assert worker.window_size == 240
+    assert worker.window_size == 200
     assert worker.step_size == 20
     assert worker.fs == 200
     assert worker.cadence_hz == 10.0
@@ -44,8 +45,8 @@ def test_worker_initialization_defaults_and_buffers(loaded_model: Model, ring_bu
     assert worker.latest_controls is None
     assert not worker.is_alive()
 
-    assert worker.raw_buffer.shape == (8, 240)
-    assert worker.filtered_buffer.shape == (8, 240)
+    assert worker.raw_buffer.shape == (8, 200)
+    assert worker.filtered_buffer.shape == (8, 200)
     assert np.all(worker.raw_buffer == 0.0)
     assert np.all(worker.filtered_buffer == 0.0)
 
@@ -100,11 +101,15 @@ def test_worker_accepts_custom_model_subclass(ring_buffer: EMGRingBuffer) -> Non
     np.testing.assert_allclose(res.angles, 90.0, atol=1e-4)
 
 
-def test_rolling_raw_buffer_and_filter_continuity(loaded_model: Model, ring_buffer: EMGRingBuffer) -> None:
+def test_rolling_raw_buffer_and_filter_continuity(ring_buffer: EMGRingBuffer) -> None:
+    class DummyModel(BaseEMGModel):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.full((x.shape[0], 15), 120.0, device=x.device)
+
     prep = Preprocess(fs=200, bandpass=[15, 95], notch=50, channels=8)
     worker = StreamingInferenceWorker(
         ring_buffer=ring_buffer,
-        model=loaded_model,
+        model=DummyModel(window_size=60),
         preprocessor=prep,
         window_size=60,
         step=20,
@@ -207,15 +212,29 @@ def test_end_to_end_streaming_mock_streamer_and_udp(loaded_model: Model, ring_bu
 
 def test_worker_warmup_and_reset(loaded_model: Model, ring_buffer: EMGRingBuffer) -> None:
     worker = StreamingInferenceWorker(ring_buffer=ring_buffer, model=loaded_model)
-    data = np.random.randn(8, 240).astype(np.float32)
+    data = np.random.randn(8, 200).astype(np.float32)
     worker.warmup(initial_emg=data)
     assert worker.is_warmed_up
-    assert worker.steps_completed == 12
+    assert worker.steps_completed == 10
 
     worker.reset()
     assert worker.steps_completed == 0
     assert not worker.is_warmed_up
     assert np.all(worker.raw_buffer == 0.0)
+
+
+def test_worker_waveformer_intent_step(loaded_model: Model, ring_buffer: EMGRingBuffer) -> None:
+    worker = StreamingInferenceWorker(ring_buffer=ring_buffer, model=loaded_model)
+    chunk = np.random.randn(8, 20).astype(np.float32)
+    res = worker.step(raw_chunk=chunk, transmit=False)
+
+    assert 0 <= res.intent_id < 6
+    assert res.intent_name in {"Relax", "Open", "Close", "Wave-In", "Wave-Out", "Pinch"}
+    assert res.class_probs is not None and res.class_probs.shape == (6,)
+    assert np.isclose(np.sum(res.class_probs), 1.0, atol=1e-5)
+    assert worker.latest_intent_id == res.intent_id
+    assert worker.latest_intent_name == res.intent_name
+    assert worker.latest_class_probs is not None
 
 
 def test_worker_invalid_input_and_channel_calibration(loaded_model: Model, ring_buffer: EMGRingBuffer) -> None:
@@ -237,3 +256,52 @@ def test_worker_invalid_input_and_channel_calibration(loaded_model: Model, ring_
     assert summary["extensor_pod"] == 3
     assert summary["flexor_pod"] == 7
     assert worker.is_calibrated
+
+
+def test_waveformer_6class_user_calibration_and_roundtrip(tmp_path: Path) -> None:
+    """Verify 6-class WaveFormer user calibration adapts rotation/scaling and saves/reloads cleanly."""
+    rng = np.random.default_rng(7)
+    t_ax = np.arange(360, dtype=np.float32) / 200.0
+
+    def _make_seg(ch_amps: list[float]) -> np.ndarray:
+        seg = rng.normal(0.0, 0.8, size=(8, 360)).astype(np.float32)
+        for ch, amp in enumerate(ch_amps):
+            seg[ch] += amp * np.sin(2.0 * np.pi * (35.0 + 4.0 * ch) * t_ax)
+        return seg
+
+    class_segments = {
+        0: _make_seg([8.0, 4.0, 1.5, 1.5, 1.5, 2.0, 2.0, 5.0]),
+        1: _make_seg([36.0, 14.0, 4.0, 4.0, 5.0, 12.0, 6.0, 24.0]),
+        2: _make_seg([14.0, 16.0, 7.0, 14.0, 19.0, 11.0, 22.0, 22.0]),
+        3: _make_seg([12.0, 18.0, 6.0, 8.0, 12.0, 24.0, 26.0, 14.0]),
+        4: _make_seg([38.0, 10.0, 3.0, 4.0, 5.0, 8.0, 6.0, 28.0]),
+        5: _make_seg([28.0, 12.0, 5.0, 8.0, 14.0, 10.0, 12.0, 18.0]),
+    }
+
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    model = Model(channels=8, targets=15, num_classes=6, window_size=200).to(dev)
+    rb = EMGRingBuffer(capacity=1000, channels=8)
+    worker = StreamingInferenceWorker(ring_buffer=rb, model=model, device=dev)
+
+    calib_file = tmp_path / "waveformer_calibration.json"
+    info = worker.calibrate_guided_6class(class_segments, save_path=calib_file)
+    assert model.is_user_calibrated
+    assert calib_file.is_file()
+    assert len(info["channel_perm"]) == 8
+    assert info["calibrated_classes"] == [0, 1, 2, 3, 4, 5]
+
+    worker.reset()
+    rest_seg = class_segments[0]
+    for s in range(0, 220, 20):
+        res_r = worker.step(raw_chunk=rest_seg[:, s : s + 20], transmit=False)
+    assert res_r.intent_id == 0
+
+    fist_seg = class_segments[2]
+    for s in range(0, 260, 20):
+        res_f = worker.step(raw_chunk=fist_seg[:, s : s + 20], transmit=False)
+    assert res_f.intent_id == 2
+
+    model2 = Model(channels=8, targets=15, num_classes=6, window_size=200).to(dev)
+    assert model2.load_calibration(calib_file)
+    assert model2.is_user_calibrated
+    assert model2.calib_prototypes is not None and model2.calib_prototypes.shape[0] == 6

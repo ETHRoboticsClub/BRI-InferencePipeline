@@ -9,7 +9,7 @@ import pathlib
 import socket
 import threading
 import time
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 import torch
@@ -17,7 +17,7 @@ import yaml
 
 from src.kinematics.mapping import map_angles_to_controls
 from src.kinematics.udp_sender import UDPSender
-from src.model.model import Model
+from src.model.model import Model, build_model_from_config
 from src.preprocess import Preprocess
 from src.stream.ring_buffer import EMGRingBuffer
 
@@ -33,10 +33,22 @@ def _load_default_params(path: pathlib.Path = DEFAULT_PARAMS_PATH) -> dict[str, 
             if isinstance(data, dict):
                 return data
     return {
-        "preprocessing": {"fs": 200, "bandpass": [15, 95], "notch": 50, "channels": 8},
-        "windowing": {"window_size": 240, "sub_window": 60, "step": 20, "queue_len": 10},
+        "preprocessing": {"mode": "waveformer", "fs": 200, "bandpass": [15, 95], "notch": 50, "channels": 8},
+        "windowing": {"window_size": 200, "sub_window": 200, "step": 20, "queue_len": 1, "total_window": 200},
         "socket": {"host": "127.0.0.1", "port": 5005},
-        "model": {"channels": 8, "targets": 15, "hidden": 64},
+        "model": {
+            "arch": "waveformer",
+            "channels": 8,
+            "targets": 15,
+            "num_classes": 6,
+            "window_size": 200,
+            "patch_size": [1, 20],
+            "embed_dim": 256,
+            "depth": 6,
+            "num_heads": 8,
+            "mlp_ratio": 2.0,
+            "wt_levels": 3,
+        },
     }
 
 
@@ -50,6 +62,9 @@ class StepResult:
     compute_latency_ms: float
     transport_latency_ms: float
     timestamp: float
+    intent_id: int = 0
+    intent_name: str = "Relax"
+    class_probs: np.ndarray | None = None
 
     @property
     def angles_deg(self) -> np.ndarray:
@@ -188,20 +203,19 @@ class StreamingInferenceWorker:
         pace_loop: bool = True,
         pop_timeout: float = 0.25,
         step_callback: Callable[[StepResult], None] | None = None,
-        device: str | torch.device = "cpu",
-        normalize_emg: bool = True,
+        device: str | torch.device | None = None,
+        normalize_emg: bool | None = None,
         channel_scale: float | Sequence[float] | np.ndarray | None = None,
     ) -> None:
         self.params = params if params is not None else _load_default_params()
         prep_cfg = self.params.get("preprocessing", {})
         win_cfg = self.params.get("windowing", {})
-        model_cfg = self.params.get("model", {})
 
         self.fs = int(fs if fs is not None else prep_cfg.get("fs", 200))
         self.channels = int(prep_cfg.get("channels", 8))
-        self.sub_window = int(sub_window if sub_window is not None else win_cfg.get("sub_window", 60))
+        self.sub_window = int(sub_window if sub_window is not None else win_cfg.get("sub_window", 200))
         self.step_size = int(step if step is not None else win_cfg.get("step", 20))
-        self.queue_len = int(queue_len if queue_len is not None else win_cfg.get("queue_len", 10))
+        self.queue_len = int(queue_len if queue_len is not None else win_cfg.get("queue_len", 1))
         default_win = self.sub_window + (self.queue_len - 1) * self.step_size
         self.window_size = int(window_size if window_size is not None else win_cfg.get("window_size", default_win))
 
@@ -223,7 +237,11 @@ class StreamingInferenceWorker:
         self.pace_loop = bool(pace_loop)
         self.pop_timeout = float(pop_timeout)
         self.step_callback = step_callback
-        self.device = torch.device(device)
+        if device is None or str(device).lower() == "auto":
+            resolved_device = "cuda" if torch.cuda.is_available() else "cpu"
+        else:
+            resolved_device = device
+        self.device = torch.device(resolved_device)
 
         if preprocessor is not None:
             self.preprocessor = preprocessor
@@ -238,17 +256,39 @@ class StreamingInferenceWorker:
         if model is not None:
             self.model = model
         else:
-            self.model = Model(
-                channels=self.channels,
-                targets=int(model_cfg.get("targets", 15)),
-                window_size=self.window_size,
-                hidden=int(model_cfg.get("hidden", 64)),
-            )
+            if isinstance(self.params, dict) and (
+                str(self.params.get("model", {}).get("arch", "waveformer")).lower() == "waveformer"
+            ):
+                resolved_params = dict(self.params)
+                resolved_win = dict(resolved_params.get("windowing", {}))
+                resolved_win["total_window"] = self.window_size
+                resolved_win["window_size"] = self.window_size
+                resolved_win["step"] = self.step_size
+                resolved_params["windowing"] = resolved_win
+                self.model = build_model_from_config(resolved_params)
+            else:
+                self.model = Model(channels=self.channels, window_size=self.window_size, params=self.params)
         self.model.to(self.device)
         self.model.eval()
+        if hasattr(self.model, "predict_intent_step"):
+            with torch.no_grad():
+                self.model.predict_intent_step(
+                    np.zeros((self.channels, self.window_size), dtype=np.float32)
+                )
+            if hasattr(self.model, "reset"):
+                self.model.reset()
+        self._latest_intent_id: int = 0
+        self._latest_intent_name: str = "Relax"
+        self._latest_class_probs: np.ndarray | None = None
 
         self.udp_sender = udp_sender
-        self.norm_enabled = bool(normalize_emg)
+        norm_cfg = self.params.get("normalization", {})
+        if normalize_emg is not None:
+            self.norm_enabled = bool(normalize_emg)
+        elif getattr(self.model, "handles_normalization", False):
+            self.norm_enabled = False
+        else:
+            self.norm_enabled = bool(norm_cfg.get("enabled", True))
         self.channel_offset: np.ndarray = np.zeros((self.channels, 1), dtype=np.float32)
         self._user_channel_scale: np.ndarray | None = None
         if channel_scale is not None:
@@ -319,7 +359,10 @@ class StreamingInferenceWorker:
         perm = np.roll(np.arange(self.channels, dtype=np.int64), -ext_pod)
         combined = np.concatenate([open_arr, fist_arr], axis=1)[perm]
         offset = np.mean(combined, axis=1, keepdims=True)
-        ch_std = np.maximum(np.std(combined - offset, axis=1, keepdims=True), 1.0)
+        if getattr(self.model, "handles_normalization", False):
+            ch_std = np.ones((self.channels, 1), dtype=np.float32)
+        else:
+            ch_std = np.maximum(np.std(combined - offset, axis=1, keepdims=True), 1.0)
 
         with self._state_lock:
             self.channel_perm = perm
@@ -332,6 +375,27 @@ class StreamingInferenceWorker:
             "flexor_pod": flex_pod + 1,
             "channel_perm": perm.tolist(),
         }
+
+    def calibrate_guided_6class(
+        self,
+        class_segments: Mapping[int, Sequence[np.ndarray] | np.ndarray],
+        save_path: str | pathlib.Path | None = None,
+    ) -> dict[str, Any]:
+        """Run 6-class WaveFormer user calibration (rotation, per-pod scaling, and prototypes)."""
+        if hasattr(self.model, "fit_user_calibration"):
+            info = self.model.fit_user_calibration(class_segments)
+            if save_path is not None and hasattr(self.model, "save_calibration"):
+                self.model.save_calibration(save_path)
+            with self._state_lock:
+                self.channel_perm = np.asarray(info["channel_perm"], dtype=np.int64)
+                self.is_calibrated = True
+            return info
+
+        open_seg = class_segments.get(1)
+        fist_seg = class_segments.get(2)
+        if open_seg is None or fist_seg is None:
+            raise ValueError("Legacy calibrate_guided requires class 1 (Open) and class 2 (Close) segments.")
+        return self.calibrate_guided(open_seg, fist_seg)
 
     @property
     def raw_buffer(self) -> np.ndarray:
@@ -373,6 +437,21 @@ class StreamingInferenceWorker:
         return self.latest_controls
 
     @property
+    def latest_intent_id(self) -> int:
+        with self._state_lock:
+            return self._latest_intent_id
+
+    @property
+    def latest_intent_name(self) -> str:
+        with self._state_lock:
+            return self._latest_intent_name
+
+    @property
+    def latest_class_probs(self) -> np.ndarray | None:
+        with self._state_lock:
+            return self._latest_class_probs.copy() if self._latest_class_probs is not None else None
+
+    @property
     def latest_step_result(self) -> StepResult | None:
         with self._state_lock:
             return self._latest_step_result
@@ -406,6 +485,9 @@ class StreamingInferenceWorker:
             self._samples_processed = 0
             self._latest_angles = None
             self._latest_controls = None
+            self._latest_intent_id = 0
+            self._latest_intent_name = "Relax"
+            self._latest_class_probs = None
             self._latest_step_result = None
             self.latency_monitor.reset()
 
@@ -466,6 +548,10 @@ class StreamingInferenceWorker:
         norm_chunk = self._normalize_chunk(chunk)
         filtered_chunk = self.preprocessor.filter_chunk(norm_chunk)
 
+        is_intent_classifier = bool(
+            getattr(self.model, "is_intent_classifier", False) and hasattr(self.model, "predict_intent_step")
+        )
+
         with self._state_lock:
             self._raw_buffer[:, : -self.step_size] = self._raw_buffer[:, self.step_size :]
             self._raw_buffer[:, -self.step_size :] = chunk
@@ -473,13 +559,32 @@ class StreamingInferenceWorker:
             self._filtered_buffer[:, -self.step_size :] = filtered_chunk
             self._raw_samples_accumulated += self.step_size
             self._samples_processed += self.step_size
-            window_snapshot = self._filtered_buffer.copy()
+            samples_processed_now = self._samples_processed
+            if is_intent_classifier:
+                if getattr(self.model, "is_user_calibrated", False):
+                    raw_snapshot = self._raw_buffer.copy()
+                else:
+                    raw_snapshot = self._raw_buffer[self.channel_perm].copy()
+            else:
+                window_snapshot = self._filtered_buffer.copy()
 
-        angles_deg = self._predict_angles(window_snapshot)
-        t_compute_end = time.perf_counter()
-        compute_latency_ms = (t_compute_end - t_compute_start) * 1000.0
+        if is_intent_classifier:
+            intent_id, intent_name, class_probs, angles_deg, controls = self.model.predict_intent_step(
+                raw_snapshot,
+                step_increment=self.step_size,
+                window_end_index=samples_processed_now - 1,
+            )
+            t_compute_end = time.perf_counter()
+            compute_latency_ms = (t_compute_end - t_compute_start) * 1000.0
+        else:
+            intent_id = 0
+            intent_name = "Relax"
+            class_probs = None
+            angles_deg = self._predict_angles(window_snapshot)
+            t_compute_end = time.perf_counter()
+            compute_latency_ms = (t_compute_end - t_compute_start) * 1000.0
+            controls = map_angles_to_controls(angles_deg, params=self.params)
 
-        controls = map_angles_to_controls(angles_deg, params=self.params)
         if transmit and self.udp_sender is not None:
             self.udp_sender.send(controls)
 
@@ -497,6 +602,9 @@ class StreamingInferenceWorker:
             step_idx = self._steps_completed
             self._latest_angles = angles_deg
             self._latest_controls = controls
+            self._latest_intent_id = int(intent_id)
+            self._latest_intent_name = str(intent_name)
+            self._latest_class_probs = class_probs.copy() if class_probs is not None else None
             res = StepResult(
                 step_index=step_idx,
                 angles=angles_deg,
@@ -504,6 +612,9 @@ class StreamingInferenceWorker:
                 compute_latency_ms=compute_latency_ms,
                 transport_latency_ms=transport_latency_ms,
                 timestamp=t_done,
+                intent_id=int(intent_id),
+                intent_name=str(intent_name),
+                class_probs=self._latest_class_probs,
             )
             self._latest_step_result = res
 

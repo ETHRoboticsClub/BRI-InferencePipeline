@@ -1,40 +1,63 @@
+"""Primary EMG model export for BRI-InferencePipeline (WaveFormer 6-class classifier)."""
+
 from __future__ import annotations
 
-import torch
-from torch import nn
+from typing import Any, Mapping
 
 from src.model.base import BaseEMGModel
+from src.model.waveformer import WaveFormer, Waveformer_base, WaveFormerClassifier
 
 
-class Model(BaseEMGModel):
-    """Template sEMG-to-kinematics model `(B, C, W) -> (B, 15)`.
+def build_model_from_config(cfg: Mapping[str, Any]) -> BaseEMGModel:
+    """Construct WaveFormerClassifier from params dict."""
+    prep_cfg = cfg.get("preprocessing", {})
+    win_cfg = cfg.get("windowing", {})
+    model_cfg = cfg.get("model", {})
+    intent_cfg = cfg.get("intent_control", {})
 
-    Replace this class on a feature branch with your own architecture
-    (e.g. CNN, TCN, Transformer, GRU, or Riemannian decoder).
-    """
+    arch = str(model_cfg.get("arch", "waveformer")).lower()
+    if arch != "waveformer":
+        raise ValueError(f"Unsupported model arch {arch!r}; expected 'waveformer'")
 
-    def __init__(
-        self,
-        channels: int = 8,
-        targets: int = 15,
-        window_size: int = 240,
-        hidden: int = 64,
-        **_kwargs: object,
-    ) -> None:
-        super().__init__(channels=channels, targets=targets, window_size=window_size)
-        self.hidden = int(hidden)
-        self.net = nn.Sequential(
-            nn.Linear(self.channels * 2, self.hidden),
-            nn.ReLU(),
-            nn.Linear(self.hidden, self.targets),
-        )
-        nn.init.zeros_(self.net[-1].weight)
-        nn.init.constant_(self.net[-1].bias, 170.0)
+    channels = int(prep_cfg.get("channels", model_cfg.get("channels", 8)))
+    targets = int(model_cfg.get("targets", 15))
+    num_classes = int(model_cfg.get("num_classes", 6))
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if x.dim() == 2:
-            x = x.unsqueeze(0)
-        rms = torch.sqrt(torch.mean(x**2, dim=-1) + 1e-6)
-        mav = torch.mean(torch.abs(x), dim=-1)
-        feats = torch.cat([rms, mav], dim=-1)
-        return torch.clamp(self.net(feats), 0.0, 180.0)
+    patch_raw = model_cfg.get("patch_size", [1, 20])
+    window_size = int(win_cfg.get("total_window", model_cfg.get("window_size", 200)))
+    return WaveFormerClassifier(
+        channels=channels,
+        targets=targets,
+        window_size=window_size,
+        num_classes=num_classes,
+        patch_size=(int(patch_raw[0]), int(patch_raw[1])),
+        input_channels=int(model_cfg.get("input_channels", 1)),
+        embed_dim=int(model_cfg.get("embed_dim", 256)),
+        depth=int(model_cfg.get("depth", 6)),
+        num_heads=int(model_cfg.get("num_heads", 8)),
+        mlp_ratio=float(model_cfg.get("mlp_ratio", 2.0)),
+        wt_levels=int(model_cfg.get("wt_levels", 3)),
+        wt_type=str(model_cfg.get("wt_type", "db1")),
+        wt_kernel_size=int(model_cfg.get("wt_kernel_size", 3)),
+        highfreq_dropout=float(model_cfg.get("highfreq_dropout", 0.1)),
+        dropout=float(model_cfg.get("dropout", 0.1)),
+        drop_path=float(model_cfg.get("drop_path", 0.1)),
+        prob_ema_alpha=float(model_cfg.get("prob_ema_alpha", 0.55)),
+        transition_alpha=float(intent_cfg.get("transition_alpha", 0.35)),
+        scale_divisor=float(prep_cfg.get("scale_divisor", 128.0)),
+        hand_choice=str(prep_cfg.get("hand_choice", "right")),
+        remove_dc=bool(prep_cfg.get("remove_dc", True)),
+        params=cfg,
+    )
+
+
+Model = WaveFormerClassifier
+
+__all__ = [
+    "BaseEMGModel",
+    "Model",
+    "WaveFormer",
+    "WaveFormerClassifier",
+    "Waveformer_base",
+    "build_model_from_config",
+]

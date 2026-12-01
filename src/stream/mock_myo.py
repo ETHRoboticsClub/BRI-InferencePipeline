@@ -44,6 +44,7 @@ class MockMyoStreamer:
     """High-precision 200 Hz sEMG streaming worker for replay or synthetic waveforms."""
 
     DEFAULT_CANDIDATE_PATHS = [
+        pathlib.Path(__file__).resolve().parents[2] / "data" / "recordings" / "reactemg_6class_demo.npz",
         pathlib.Path(__file__).resolve().parents[2] / "data" / "recordings" / "myo_intrasubject.npz",
         pathlib.Path(__file__).resolve().parents[3]
         / "BRI-TrainingPipeline"

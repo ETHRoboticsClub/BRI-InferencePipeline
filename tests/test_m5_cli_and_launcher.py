@@ -195,7 +195,11 @@ class TestBashLaunchersAndSimulator:
 
     def test_bash_scripts_exist_and_no_ps1_or_bat(self) -> None:
         assert not list(PROJECT_ROOT.glob("*.ps1")), "No .ps1 scripts should exist"
-        assert not list(PROJECT_ROOT.glob("*.bat")), "No .bat scripts should exist"
+        bat_scripts = sorted(p.name for p in PROJECT_ROOT.glob("*.bat"))
+        assert bat_scripts == ["run_waveformer_inference.bat", "run_waveformer_mock.bat"]
+        for bat_name in bat_scripts:
+            bat_content = (PROJECT_ROOT / bat_name).read_text(encoding="utf-8")
+            assert 'cd /d "%~dp0"' in bat_content
         for sh_name in ("run.sh", "view_emg.sh", "scan_myo.sh", "record_and_train.sh"):
             sh_path = PROJECT_ROOT / sh_name
             assert sh_path.is_file(), f"Missing {sh_name}"

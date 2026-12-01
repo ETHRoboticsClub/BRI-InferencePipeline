@@ -16,6 +16,7 @@ import threading
 import time
 from typing import Any, Sequence
 
+import numpy as np
 import yaml
 
 # Ensure project root is present on sys.path
@@ -24,7 +25,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.kinematics.udp_sender import UDPSender  # noqa: E402
-from src.model.model import Model  # noqa: E402
+from src.model.model import Model, build_model_from_config  # noqa: E402
 from src.preprocess import Preprocess  # noqa: E402
 from src.stream.ble_myo import BleMyoClient  # noqa: E402
 from src.stream.mock_myo import MockMyoStreamer  # noqa: E402
@@ -35,7 +36,17 @@ logger = logging.getLogger("run_pipeline")
 
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "src" / "params.yaml"
 DEFAULT_WEIGHTS_PATH = PROJECT_ROOT / "models" / "best_model.pt"
-DEFAULT_DATA_PATH = PROJECT_ROOT.parent / "BRI-TrainingPipeline" / "data" / "raw" / "emg_fk" / "subject_01_trial_01.npz"
+DEFAULT_DEMO_PATH = PROJECT_ROOT / "data" / "recordings" / "reactemg_6class_demo.npz"
+DEFAULT_RECORDING_PATH = PROJECT_ROOT / "data" / "recordings" / "myo_intrasubject.npz"
+DEFAULT_DATA_PATH = (
+    DEFAULT_DEMO_PATH
+    if DEFAULT_DEMO_PATH.is_file()
+    else (
+        DEFAULT_RECORDING_PATH
+        if DEFAULT_RECORDING_PATH.is_file()
+        else PROJECT_ROOT.parent / "BRI-TrainingPipeline" / "data" / "raw" / "emg_fk" / "subject_01_trial_01.npz"
+    )
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -108,6 +119,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional Bluetooth MAC address of target Myo armband (e.g. 'DC:9C:FE:88:60:AC').",
     )
     parser.add_argument(
+        "--device",
+        type=str,
+        default="auto",
+        help="Torch execution device ('auto', 'cuda', or 'cpu').",
+    )
+    parser.add_argument(
         "--verbose",
         "-v",
         action="store_true",
@@ -154,10 +171,10 @@ def load_config(config_path: pathlib.Path) -> dict[str, Any]:
         resolved_path,
     )
     return {
-        "preprocessing": {"fs": 200, "bandpass": [15, 95], "notch": 50, "channels": 8},
-        "windowing": {"sub_window": 60, "step": 20, "queue_len": 10},
+        "preprocessing": {"mode": "waveformer", "fs": 200, "bandpass": [15, 95], "notch": 50, "channels": 8},
+        "windowing": {"window_size": 200, "sub_window": 200, "step": 20, "queue_len": 1, "total_window": 200},
         "socket": {"host": "127.0.0.1", "port": 5005},
-        "model": {"channels": 8, "targets": 15, "hidden": 64},
+        "model": {"arch": "waveformer", "channels": 8, "targets": 15, "num_classes": 6, "window_size": 200},
     }
 
 
@@ -252,20 +269,19 @@ def run_pipeline(args: argparse.Namespace) -> int:
     channels = int(prep_cfg.get("channels", 8))
     bandpass = prep_cfg.get("bandpass", [15, 95])
     notch = float(prep_cfg.get("notch", 50.0))
-    sub_window = int(win_cfg.get("sub_window", 60))
+    sub_window = int(win_cfg.get("sub_window", 200))
     step = int(win_cfg.get("step", 20))
-    queue_len = int(win_cfg.get("queue_len", 10))
-    targets = int(model_cfg.get("targets", 15))
-    hidden = int(model_cfg.get("hidden", 64))
+    queue_len = int(win_cfg.get("queue_len", 1))
+    length = int(model_cfg.get("length", queue_len))
+    window_size = int(win_cfg.get("total_window", model_cfg.get("window_size", sub_window + (length - 1) * step)))
 
     # 2. Initialize Model and load weights
-    model = Model(
-        channels=channels,
-        targets=targets,
-        hidden=hidden,
-        sub_window=sub_window,
-        step=step,
-    )
+    if str(model_cfg.get("arch", "waveformer")).lower() == "waveformer":
+        model = build_model_from_config(config)
+    else:
+        model = Model(
+            channels=channels, targets=int(model_cfg.get("targets", 15)), window_size=window_size, params=config
+        )
 
     weights_path = pathlib.Path(args.weights).resolve()
     if weights_path.is_file():
@@ -279,6 +295,21 @@ def run_pipeline(args: argparse.Namespace) -> int:
     else:
         logger.warning("Weights file not found at %s. Running with initialized weights.", weights_path)
 
+    data_source_path = args.data
+    if data_source_path is None and DEFAULT_DATA_PATH.is_file():
+        data_source_path = DEFAULT_DATA_PATH
+
+    if hasattr(model, "load_calibration"):
+        is_user_recording = data_source_path is not None and (
+            "myo_intrasubject" in str(data_source_path).lower() or "session_" in str(data_source_path).lower()
+        )
+        if args.mode in ("ble", "auto") or is_user_recording:
+            calib_cand = weights_path.parent / "waveformer_calibration.json"
+            if not calib_cand.is_file():
+                calib_cand = PROJECT_ROOT / "models" / "waveformer_calibration.json"
+            if calib_cand.is_file() and model.load_calibration(calib_cand):
+                logger.info("Loaded user WaveFormer calibration from %s", calib_cand)
+
     model.eval()
 
     # 3. Initialize Preprocessor
@@ -290,7 +321,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
     )
 
     # 4. Initialize Ring Buffer & UDP Sender
-    ring_buffer = EMGRingBuffer(capacity=2000, channels=channels)
+    ring_buffer = EMGRingBuffer(capacity=max(2000, model.window_size * 2), channels=channels)
     udp_sender = UDPSender(host=args.host, port=args.port)
 
     # 5. Initialize Streaming Worker
@@ -300,19 +331,17 @@ def run_pipeline(args: argparse.Namespace) -> int:
         preprocessor=preprocessor,
         udp_sender=udp_sender,
         params=config,
+        window_size=model.window_size,
         sub_window=sub_window,
         step=step,
-        queue_len=queue_len,
+        queue_len=getattr(model, "length", 1),
         fs=fs,
         cadence_hz=args.rate,
         pace_loop=True,
+        device=getattr(args, "device", "auto"),
     )
 
-    # 6. Initialize Acquisition Source based on mode
-    data_source_path = args.data
-    if data_source_path is None and DEFAULT_DATA_PATH.is_file():
-        data_source_path = DEFAULT_DATA_PATH
-
+    # 6. Initialize Acquisition Source based on mode (data_source_path resolved above)
     streamer: MockMyoStreamer | None = None
     ble_client: BleMyoClient | None = None
     active_mode_str = args.mode
@@ -364,6 +393,12 @@ def run_pipeline(args: argparse.Namespace) -> int:
             ble_client.start(wait_ready=False)
             active_mode_str = "ble (physical armband)"
 
+        # Warm up compute kernels before starting timed inference loop
+        if hasattr(worker.model, "predict_intent_step"):
+            _ = worker.model.predict_intent_step(np.zeros((channels, window_size), dtype=np.float32))
+            if hasattr(worker.model, "reset"):
+                worker.model.reset()
+
         # Start inference worker
         worker.start()
         logger.info("Inference worker started at %.1f Hz. Pipeline active.", args.rate)
@@ -386,9 +421,15 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 if current_step > last_log_step:
                     latest_res = worker.latest_step_result
                     if latest_res is not None:
+                        conf_pct = (
+                            float(np.max(latest_res.class_probs)) * 100.0 if latest_res.class_probs is not None else 0.0
+                        )
                         logger.info(
-                            "[LAT] Step %5d | Comp: %5.2f ms | Trans: %5.2f ms | Mean: %5.2f ms",
+                            "[LAT] Step %5d | Intent: %-8s (%5.1f%%) | Comp: %5.2f ms | "
+                            "Trans: %5.2f ms | Mean: %5.2f ms",
                             current_step,
+                            latest_res.intent_name,
+                            conf_pct,
                             latest_res.compute_latency_ms,
                             latest_res.transport_latency_ms,
                             worker.mean_compute_latency_ms,

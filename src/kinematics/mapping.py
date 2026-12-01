@@ -218,3 +218,14 @@ def map_angles_to_controls(
     ctrl[19] = np.clip(f_lf_0, 0.0, 1.0)
 
     return np.clip(ctrl, 0.0, 1.0).astype(np.float32)
+
+
+
+from src.kinematics.intent_mapping import (  # noqa: E402, F401
+    CANONICAL_CLASS_ANGLES_DEG,
+    CLASS_NAMES_6,
+    WRIST_OVERRIDES,
+    IntentPoseMapper,
+    intent_to_angles,
+    intent_to_controls,
+)
