@@ -325,6 +325,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
     udp_sender = UDPSender(host=args.host, port=args.port)
 
     # 5. Initialize Streaming Worker
+    use_pace_loop = abs(float(args.rate) - (fs / step)) > 1e-6
     worker = StreamingInferenceWorker(
         ring_buffer=ring_buffer,
         model=model,
@@ -337,7 +338,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
         queue_len=getattr(model, "length", 1),
         fs=fs,
         cadence_hz=args.rate,
-        pace_loop=True,
+        pace_loop=use_pace_loop,
+        drop_backlog=True,
         device=getattr(args, "device", "auto"),
     )
 
@@ -385,7 +387,13 @@ def run_pipeline(args: argparse.Namespace) -> int:
         signal.signal(signal.SIGTERM, _signal_handler)
 
     try:
-        # Start acquisition
+        # Warm up compute kernels before starting acquisition so no backlog accumulates
+        if hasattr(worker.model, "predict_intent_step"):
+            _ = worker.model.predict_intent_step(np.zeros((channels, window_size), dtype=np.float32))
+            if hasattr(worker.model, "reset"):
+                worker.model.reset()
+
+        # Start acquisition & inference worker
         if streamer is not None:
             streamer.start()
             active_mode_str = f"mock ({streamer.data_source_type})"
@@ -393,13 +401,6 @@ def run_pipeline(args: argparse.Namespace) -> int:
             ble_client.start(wait_ready=False)
             active_mode_str = "ble (physical armband)"
 
-        # Warm up compute kernels before starting timed inference loop
-        if hasattr(worker.model, "predict_intent_step"):
-            _ = worker.model.predict_intent_step(np.zeros((channels, window_size), dtype=np.float32))
-            if hasattr(worker.model, "reset"):
-                worker.model.reset()
-
-        # Start inference worker
         worker.start()
         logger.info("Inference worker started at %.1f Hz. Pipeline active.", args.rate)
 

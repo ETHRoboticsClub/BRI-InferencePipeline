@@ -201,6 +201,7 @@ class StreamingInferenceWorker:
         fs: int | None = None,
         cadence_hz: float | None = None,
         pace_loop: bool = True,
+        drop_backlog: bool = False,
         pop_timeout: float = 0.25,
         step_callback: Callable[[StepResult], None] | None = None,
         device: str | torch.device | None = None,
@@ -235,6 +236,7 @@ class StreamingInferenceWorker:
 
         self.ring_buffer = ring_buffer
         self.pace_loop = bool(pace_loop)
+        self.drop_backlog = bool(drop_backlog)
         self.pop_timeout = float(pop_timeout)
         self.step_callback = step_callback
         if device is None or str(device).lower() == "auto":
@@ -531,18 +533,28 @@ class StreamingInferenceWorker:
         pop_timeout: float | None = None,
         transmit: bool = True,
     ) -> StepResult:
+        explicit_chunk = raw_chunk is not None
         if raw_chunk is None:
             wait_timeout = self.pop_timeout if pop_timeout is None else float(pop_timeout)
-            raw_chunk, timestamps = self.ring_buffer.pop_chunk(self.step_size, timeout=wait_timeout)
+            if self.drop_backlog:
+                raw_chunk, timestamps = self.ring_buffer.pop_at_least(self.step_size, timeout=wait_timeout)
+            else:
+                raw_chunk, timestamps = self.ring_buffer.pop_chunk(self.step_size, timeout=wait_timeout)
 
         chunk = np.asarray(raw_chunk, dtype=np.float32)
         if chunk.ndim != 2:
             raise ValueError(f"Expected 2D chunk array, got {chunk.ndim}D with shape {chunk.shape}")
-        if chunk.shape != (self.channels, self.step_size):
+        invalid_len = (
+            chunk.shape[1] < self.step_size
+            if (not explicit_chunk and self.drop_backlog)
+            else chunk.shape[1] != self.step_size
+        )
+        if chunk.shape[0] != self.channels or invalid_len:
             raise ValueError(
                 f"Channel count mismatch or sample size mismatch: "
                 f"expected ({self.channels}, {self.step_size}), got {chunk.shape}"
             )
+        n_new = int(chunk.shape[1])
 
         t_compute_start = time.perf_counter()
         norm_chunk = self._normalize_chunk(chunk)
@@ -553,12 +565,16 @@ class StreamingInferenceWorker:
         )
 
         with self._state_lock:
-            self._raw_buffer[:, : -self.step_size] = self._raw_buffer[:, self.step_size :]
-            self._raw_buffer[:, -self.step_size :] = chunk
-            self._filtered_buffer[:, : -self.step_size] = self._filtered_buffer[:, self.step_size :]
-            self._filtered_buffer[:, -self.step_size :] = filtered_chunk
-            self._raw_samples_accumulated += self.step_size
-            self._samples_processed += self.step_size
+            if n_new >= self.window_size:
+                self._raw_buffer[:, :] = chunk[:, -self.window_size :]
+                self._filtered_buffer[:, :] = filtered_chunk[:, -self.window_size :]
+            else:
+                self._raw_buffer[:, :-n_new] = self._raw_buffer[:, n_new:]
+                self._raw_buffer[:, -n_new:] = chunk
+                self._filtered_buffer[:, :-n_new] = self._filtered_buffer[:, n_new:]
+                self._filtered_buffer[:, -n_new:] = filtered_chunk
+            self._raw_samples_accumulated += n_new
+            self._samples_processed += n_new
             samples_processed_now = self._samples_processed
             if is_intent_classifier:
                 if getattr(self.model, "is_user_calibrated", False):
@@ -571,7 +587,7 @@ class StreamingInferenceWorker:
         if is_intent_classifier:
             intent_id, intent_name, class_probs, angles_deg, controls = self.model.predict_intent_step(
                 raw_snapshot,
-                step_increment=self.step_size,
+                step_increment=n_new,
                 window_end_index=samples_processed_now - 1,
             )
             t_compute_end = time.perf_counter()
@@ -651,7 +667,10 @@ class StreamingInferenceWorker:
                 if sleep_dur > 0:
                     if self._stop_event.wait(timeout=sleep_dur):
                         break
-                next_deadline = max(next_deadline + self.tick_period_s, time.perf_counter())
+                now_after = time.perf_counter()
+                next_deadline += self.tick_period_s
+                if now_after - next_deadline > self.tick_period_s * 2.0:
+                    next_deadline = now_after + self.tick_period_s
 
             try:
                 self.step(pop_timeout=self.pop_timeout, transmit=True)

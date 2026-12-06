@@ -513,3 +513,36 @@ def test_ble_myo_shared_connection_primary_and_follower() -> None:
     finally:
         follower.stop()
         primary.stop()
+
+
+def test_ring_buffer_pop_at_least_and_get_recent_history() -> None:
+    """Verify pop_at_least drains FIFO backlog while get_recent/history_len retain waveform history."""
+    buf = EMGRingBuffer(capacity=100, channels=8)
+    samples = np.arange(65, dtype=np.float32)[None, :].repeat(8, axis=0)
+    buf.push_chunk(samples)
+    assert len(buf) == 65
+    assert buf.total_pushed == 65
+    assert buf.history_len == 65
+
+    popped, ts = buf.pop_at_least(20, timeout=0.1)
+    assert popped.shape == (8, 65)
+    assert ts.shape == (65,)
+    np.testing.assert_array_equal(popped, samples)
+    assert len(buf) == 0
+    assert buf.history_len == 65
+
+    recent_20, _ = buf.get_recent(20)
+    assert recent_20.shape == (8, 20)
+    np.testing.assert_array_equal(recent_20, samples[:, -20:])
+
+    # Test wraparound with overflowed history (> capacity)
+    extra = (np.arange(60, dtype=np.float32) + 100.0)[None, :].repeat(8, axis=0)
+    buf.push_chunk(extra)
+    assert buf.total_pushed == 125
+    assert buf.history_len == 100
+    recent_50, _ = buf.get_recent(50)
+    np.testing.assert_array_equal(recent_50, extra[:, -50:])
+
+    buf.clear()
+    assert buf.total_pushed == 0
+    assert buf.history_len == 0

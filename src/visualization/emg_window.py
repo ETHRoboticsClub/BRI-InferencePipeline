@@ -230,7 +230,8 @@ class EMGVisualizerApp:
                 udp_sender=self.udp_sender,
                 window_size=self.model.window_size,
                 queue_len=getattr(self.model, "length", 1),
-                pace_loop=True,
+                pace_loop=False,
+                drop_backlog=True,
                 device="auto",
             )
         except Exception as exc:
@@ -831,12 +832,12 @@ class EMGVisualizerApp:
         if phase_1idx < 1 or phase_1idx > len(self._calib_phases_6):
             return
         cls_id = self._calib_phases_6[phase_1idx - 1][0]
-        buf_len = len(self.client.ring_buffer)
+        buf_len = self.client.ring_buffer.history_len
         if buf_len < 10:
             return
         take_n = min(buf_len, int(round(1.8 * self.fs)))
         try:
-            seg, _ = self.client.ring_buffer.get_latest(take_n)
+            seg, _ = self.client.ring_buffer.get_recent(take_n)
             self.calib_class_raw[cls_id] = seg.astype(np.float32, copy=True)
         except Exception as exc:
             logger.debug("Calibration segment capture failed for phase %d: %s", phase_1idx, exc)
@@ -926,7 +927,7 @@ class EMGVisualizerApp:
             self.fps = self.frame_count / elapsed_rate
             self.frame_count = 0
 
-            cur_samples = len(self.client.ring_buffer)
+            cur_samples = self.client.ring_buffer.total_pushed
             if hasattr(self.client, "is_mock") and self.client.is_mock:
                 self.sample_rate_est = float(self.fs)
             else:
@@ -996,16 +997,16 @@ class EMGVisualizerApp:
     def _render_signals_and_kinematics(self) -> None:
         """Pull latest samples, update sEMG traces, TRR inferred angles, and control meters."""
         target_n = int(self.time_window * self.fs)
-        buf_len = len(self.client.ring_buffer)
+        buf_len = self.client.ring_buffer.history_len
 
         if buf_len < 2:
             return
 
         fetch_n = min(target_n, buf_len)
         try:
-            samples, _ = self.client.ring_buffer.get_latest(fetch_n)
+            samples, _ = self.client.ring_buffer.get_recent(fetch_n)
         except Exception as e:
-            logger.debug("get_latest peek skipped: %s", e)
+            logger.debug("get_recent peek skipped: %s", e)
             return
 
         # 1. Update sEMG waveform traces
@@ -1203,7 +1204,6 @@ def run_visualizer(
         data_path=data_path,
         discovery_timeout=3.0 if mode.lower() == "auto" else 8.0,
     )
-    client.start()
 
     root = tk.Tk()
     _app = EMGVisualizerApp(
@@ -1214,6 +1214,7 @@ def run_visualizer(
         root=root,
     )
     _ = _app
+    client.start(wait_ready=False)
     root.mainloop()
 
 

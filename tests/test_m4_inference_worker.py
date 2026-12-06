@@ -305,3 +305,23 @@ def test_waveformer_6class_user_calibration_and_roundtrip(tmp_path: Path) -> Non
     assert model2.load_calibration(calib_file)
     assert model2.is_user_calibrated
     assert model2.calib_prototypes is not None and model2.calib_prototypes.shape[0] == 6
+
+
+def test_worker_drop_backlog_drains_stale_queue_in_one_step(loaded_model: Model) -> None:
+    """Verify drop_backlog=True drains a ~4 s backlog in a single step with live transport latency."""
+    rb = EMGRingBuffer(capacity=2000, channels=8)
+    worker = StreamingInferenceWorker(
+        ring_buffer=rb,
+        model=loaded_model,
+        pace_loop=False,
+        drop_backlog=True,
+    )
+    backlog = np.arange(800, dtype=np.float32)[None, :].repeat(8, axis=0)
+    rb.push_chunk(backlog)
+    res = worker.step(pop_timeout=0.2, transmit=False)
+
+    assert len(rb) == 0
+    assert rb.history_len == 800
+    assert worker.samples_processed == 800
+    assert res.transport_latency_ms < 100.0
+    np.testing.assert_array_equal(worker.raw_buffer, backlog[:, -200:])
