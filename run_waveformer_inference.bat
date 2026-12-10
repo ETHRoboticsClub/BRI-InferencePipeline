@@ -8,8 +8,8 @@ if not exist ".venv\Scripts\python.exe" (
     exit /b 1
 )
 
-if not exist "models\best_model.pt" (
-    echo [ERROR] Trained WaveFormer weights not found at "%CD%\models\best_model.pt"
+if not exist "models\waveformer_pi5_compact_int8.onnx" (
+    echo [ERROR] Compressed WaveFormer ONNX INT8 model not found at "%CD%\models\waveformer_pi5_compact_int8.onnx"
     pause
     exit /b 1
 )
@@ -23,8 +23,8 @@ start "BRI Shadow Hand (MuJoCo)" /min .venv\Scripts\python.exe -m src.sim
 timeout /t 2 /nobreak >nul
 start "" "http://localhost:8080"
 
-echo Starting WaveFormer 6-class Live Inference (Myo BLE)...
-.venv\Scripts\python.exe scripts\view_emg.py --mode ble --weights models\best_model.pt
+echo Starting WaveFormer Compact INT8 6-class Live Inference (Myo BLE)...
+.venv\Scripts\python.exe scripts\view_emg.py --mode ble --weights models\waveformer_pi5_compact_int8.onnx %*
 set "EXIT_CODE=%ERRORLEVEL%"
 
 powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*-m src.sim*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"

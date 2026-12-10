@@ -14,6 +14,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from src.model.loader import resolve_default_weights_path  # noqa: E402
 from src.visualization.emg_window import run_visualizer  # noqa: E402
 
 
@@ -44,7 +45,18 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--data", type=str, default=None, help="Path to an EMG .npz file for mock replay.")
     parser.add_argument("--mac", type=str, default=None, help="Target Myo MAC address.")
-    parser.add_argument("--weights", type=str, default="models/best_model.pt", help="Path to model checkpoint.")
+    parser.add_argument(
+        "--weights",
+        type=str,
+        default=str(resolve_default_weights_path(PROJECT_ROOT)),
+        help="Path to WaveFormer model (.onnx or .pt).",
+    )
+    parser.add_argument(
+        "--threads",
+        type=int,
+        default=4,
+        help="ONNX Runtime intra-op CPU threads (used when --weights is .onnx).",
+    )
     parser.add_argument("--no-udp", action="store_true", help="Disable UDP control transmission (:5005).")
     parser.add_argument("--window", type=float, default=0.1, help="Oscilloscope time window in seconds.")
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable debug logging.")
@@ -64,6 +76,7 @@ def main() -> None:
         model_path=args.weights,
         enable_udp=not args.no_udp,
         default_time_window=args.window,
+        intra_op_num_threads=args.threads,
     )
 
 

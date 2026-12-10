@@ -25,7 +25,12 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.kinematics.udp_sender import UDPSender  # noqa: E402
-from src.model.model import Model, build_model_from_config  # noqa: E402
+from src.model.loader import (  # noqa: E402
+    load_waveformer_model,
+    resolve_calibration_path,
+    resolve_default_weights_path,
+)
+from src.model.model import Model  # noqa: E402
 from src.preprocess import Preprocess  # noqa: E402
 from src.stream.ble_myo import BleMyoClient  # noqa: E402
 from src.stream.mock_myo import MockMyoStreamer  # noqa: E402
@@ -35,7 +40,7 @@ from src.stream.worker import StreamingInferenceWorker  # noqa: E402
 logger = logging.getLogger("run_pipeline")
 
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "src" / "params.yaml"
-DEFAULT_WEIGHTS_PATH = PROJECT_ROOT / "models" / "best_model.pt"
+DEFAULT_WEIGHTS_PATH = resolve_default_weights_path(PROJECT_ROOT)
 DEFAULT_DEMO_PATH = PROJECT_ROOT / "data" / "recordings" / "reactemg_6class_demo.npz"
 DEFAULT_RECORDING_PATH = PROJECT_ROOT / "data" / "recordings" / "myo_intrasubject.npz"
 DEFAULT_DATA_PATH = (
@@ -74,7 +79,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--weights",
         type=pathlib.Path,
         default=DEFAULT_WEIGHTS_PATH,
-        help="Path to pretrained TRR model weights checkpoint (.pt file).",
+        help="Path to WaveFormer model (.onnx or .pt file).",
+    )
+    parser.add_argument(
+        "--threads",
+        type=int,
+        default=4,
+        help="ONNX Runtime intra-op CPU threads (used when --weights is .onnx).",
     )
     parser.add_argument(
         "--config",
@@ -275,25 +286,34 @@ def run_pipeline(args: argparse.Namespace) -> int:
     length = int(model_cfg.get("length", queue_len))
     window_size = int(win_cfg.get("total_window", model_cfg.get("window_size", sub_window + (length - 1) * step)))
 
-    # 2. Initialize Model and load weights
+    # 2. Initialize Model and load weights (.onnx via ONNX Runtime or .pt via PyTorch)
+    weights_path = pathlib.Path(args.weights)
+    if not weights_path.is_absolute() and not weights_path.is_file():
+        weights_path = (PROJECT_ROOT / weights_path).resolve()
+    else:
+        weights_path = weights_path.resolve()
+
     if str(model_cfg.get("arch", "waveformer")).lower() == "waveformer":
-        model = build_model_from_config(config)
+        model, weights_path = load_waveformer_model(
+            weights_path,
+            cfg=config,
+            intra_op_num_threads=getattr(args, "threads", 4),
+            project_root=PROJECT_ROOT,
+        )
+        if weights_path.is_file():
+            logger.info("Loaded WaveFormer model from %s", weights_path)
+        else:
+            logger.warning("Weights file not found at %s. Running with initialized weights.", weights_path)
     else:
         model = Model(
             channels=channels, targets=int(model_cfg.get("targets", 15)), window_size=window_size, params=config
         )
-
-    weights_path = pathlib.Path(args.weights).resolve()
-    if weights_path.is_file():
-        logger.info("Loading pretrained weights from %s", weights_path)
-        try:
+        if weights_path.is_file():
+            logger.info("Loading pretrained weights from %s", weights_path)
             model.load_pretrained_weights(weights_path, map_location="cpu")
             logger.info("Pretrained model weights loaded successfully.")
-        except Exception as exc:
-            logger.error("Failed loading model weights from %s: %s", weights_path, exc)
-            raise
-    else:
-        logger.warning("Weights file not found at %s. Running with initialized weights.", weights_path)
+        else:
+            logger.warning("Weights file not found at %s. Running with initialized weights.", weights_path)
 
     data_source_path = args.data
     if data_source_path is None and DEFAULT_DATA_PATH.is_file():
@@ -304,9 +324,9 @@ def run_pipeline(args: argparse.Namespace) -> int:
             "myo_intrasubject" in str(data_source_path).lower() or "session_" in str(data_source_path).lower()
         )
         if args.mode in ("ble", "auto") or is_user_recording:
-            calib_cand = weights_path.parent / "waveformer_calibration.json"
+            calib_cand = resolve_calibration_path(weights_path, model)
             if not calib_cand.is_file():
-                calib_cand = PROJECT_ROOT / "models" / "waveformer_calibration.json"
+                calib_cand = PROJECT_ROOT / "models" / calib_cand.name
             if calib_cand.is_file() and model.load_calibration(calib_cand):
                 logger.info("Loaded user WaveFormer calibration from %s", calib_cand)
 
@@ -389,7 +409,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
     try:
         # Warm up compute kernels before starting acquisition so no backlog accumulates
         if hasattr(worker.model, "predict_intent_step"):
-            _ = worker.model.predict_intent_step(np.zeros((channels, window_size), dtype=np.float32))
+            _ = worker.model.predict_intent_step(np.zeros((channels, worker.model.window_size), dtype=np.float32))
             if hasattr(worker.model, "reset"):
                 worker.model.reset()
 

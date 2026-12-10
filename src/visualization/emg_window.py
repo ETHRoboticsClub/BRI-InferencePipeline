@@ -35,7 +35,12 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 
 from src.kinematics.udp_sender import UDPSender
-from src.model.model import build_model_from_config
+from src.model.loader import (
+    format_model_badge,
+    load_waveformer_model,
+    resolve_calibration_path,
+    resolve_default_weights_path,
+)
 from src.preprocess import Preprocess
 from src.stream.ble_myo import BleMyoClient
 from src.stream.worker import StreamingInferenceWorker
@@ -90,12 +95,14 @@ class EMGVisualizerApp:
         fs: int = 200,
         default_time_window: float = 0.1,
         root: tk.Tk | None = None,
+        intra_op_num_threads: int = 4,
     ) -> None:
         self.client = client
         self.fs = fs
         self.time_window = default_time_window
         self.channels = 8
         self.enable_udp = enable_udp
+        self.intra_op_num_threads = max(1, int(intra_op_num_threads))
 
         # 1. Setup Signal Preprocessor
         self.filter_engine = Preprocess(
@@ -175,26 +182,26 @@ class EMGVisualizerApp:
         self.root.after(50, self._update_loop)
 
     def _init_inference_engine(self, model_path: str | Path | None) -> None:
-        """Load pretrained WaveFormer classifier model and initialize streaming worker."""
+        """Load pretrained WaveFormer classifier model (.onnx or .pt) and initialize streaming worker."""
         from src.stream.worker import _load_default_params
 
         cfg = _load_default_params()
-        self.model = build_model_from_config(cfg)
-        if model_path:
-            path = Path(model_path)
-        else:
-            cand1 = Path("models/best_model.pt")
-            cand2 = Path(__file__).resolve().parent.parent.parent / "models" / "best_model.pt"
-            path = cand1 if cand1.is_file() else cand2
+        repo_root = Path(__file__).resolve().parent.parent.parent
+        target_path = Path(model_path) if model_path else resolve_default_weights_path(repo_root)
+        try:
+            self.model, path = load_waveformer_model(
+                target_path,
+                cfg=cfg,
+                intra_op_num_threads=self.intra_op_num_threads,
+                project_root=repo_root,
+            )
+            logger.info("Loaded WaveFormer model from %s", path)
+        except Exception as exc:
+            logger.warning("Failed to load weights from %s: %s", target_path, exc)
+            from src.model.model import build_model_from_config
 
-        if path.is_file():
-            try:
-                self.model.load_pretrained_weights(path, map_location="cpu")
-                logger.info("Loaded WaveFormer weights from %s", path)
-            except Exception as exc:
-                logger.warning("Failed to load weights from %s: %s", path, exc)
-        else:
-            logger.warning("No checkpoint found at %s. Using initialized weights.", path)
+            self.model = build_model_from_config(cfg)
+            path = target_path
         self.model_weights_path = path
 
         if hasattr(self.model, "load_calibration"):
@@ -204,11 +211,9 @@ class EMGVisualizerApp:
                 "myo_intrasubject" in str(data_src).lower() or "session_" in str(data_src).lower()
             )
             if not is_mock_client or is_user_recording:
-                calib_cand = path.parent / "waveformer_calibration.json"
+                calib_cand = resolve_calibration_path(path, self.model)
                 if not calib_cand.is_file():
-                    calib_cand = (
-                        Path(__file__).resolve().parent.parent.parent / "models" / "waveformer_calibration.json"
-                    )
+                    calib_cand = repo_root / "models" / calib_cand.name
                 if calib_cand.is_file() and self.model.load_calibration(calib_cand):
                     logger.info("Loaded user WaveFormer calibration from %s", calib_cand)
 
@@ -278,9 +283,10 @@ class EMGVisualizerApp:
         )
         title_lbl.pack(anchor=tk.W)
 
+        model_badge = format_model_badge(getattr(self, "model_weights_path", "models/best_model.pt"), self.model)
         sub_lbl = ttk.Label(
             title_box,
-            text="8-Channel sEMG • WaveFormer 6-Class • MuJoCo UDP Bridge",
+            text=f"8-Channel sEMG • {model_badge} • MuJoCo UDP Bridge",
             style="SubHeader.TLabel",
         )
         sub_lbl.pack(anchor=tk.W)
@@ -848,10 +854,8 @@ class EMGVisualizerApp:
         self.calib_btn.configure(text="🎯 Calibrate (C)", bg="#2a2a38")
 
         if self.worker is not None and getattr(self.worker.model, "is_waveformer", False) and self.calib_class_raw:
-            save_path = (
-                getattr(self, "model_weights_path", Path("models/best_model.pt")).parent
-                / "waveformer_calibration.json"
-            )
+            weights_ref = getattr(self, "model_weights_path", Path("models/best_model.pt"))
+            save_path = resolve_calibration_path(weights_ref, self.worker.model)
             try:
                 info = self.worker.calibrate_guided_6class(self.calib_class_raw, save_path=save_path)
                 ext_p = info.get("extensor_pod", 1)
@@ -1169,6 +1173,7 @@ def run_visualizer(
     model_path: str | None = None,
     enable_udp: bool = True,
     default_time_window: float = 0.1,
+    intra_op_num_threads: int = 4,
 ) -> None:
     """Launch the live sEMG and inferred kinematics monitor application.
 
@@ -1212,6 +1217,7 @@ def run_visualizer(
         enable_udp=enable_udp,
         default_time_window=default_time_window,
         root=root,
+        intra_op_num_threads=intra_op_num_threads,
     )
     _ = _app
     client.start(wait_ready=False)

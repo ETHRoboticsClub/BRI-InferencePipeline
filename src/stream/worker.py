@@ -557,22 +557,24 @@ class StreamingInferenceWorker:
         n_new = int(chunk.shape[1])
 
         t_compute_start = time.perf_counter()
-        norm_chunk = self._normalize_chunk(chunk)
-        filtered_chunk = self.preprocessor.filter_chunk(norm_chunk)
-
         is_intent_classifier = bool(
             getattr(self.model, "is_intent_classifier", False) and hasattr(self.model, "predict_intent_step")
         )
+        if not is_intent_classifier:
+            norm_chunk = self._normalize_chunk(chunk)
+            filtered_chunk = self.preprocessor.filter_chunk(norm_chunk)
 
         with self._state_lock:
             if n_new >= self.window_size:
                 self._raw_buffer[:, :] = chunk[:, -self.window_size :]
-                self._filtered_buffer[:, :] = filtered_chunk[:, -self.window_size :]
+                if not is_intent_classifier:
+                    self._filtered_buffer[:, :] = filtered_chunk[:, -self.window_size :]
             else:
                 self._raw_buffer[:, :-n_new] = self._raw_buffer[:, n_new:]
                 self._raw_buffer[:, -n_new:] = chunk
-                self._filtered_buffer[:, :-n_new] = self._filtered_buffer[:, n_new:]
-                self._filtered_buffer[:, -n_new:] = filtered_chunk
+                if not is_intent_classifier:
+                    self._filtered_buffer[:, :-n_new] = self._filtered_buffer[:, n_new:]
+                    self._filtered_buffer[:, -n_new:] = filtered_chunk
             self._raw_samples_accumulated += n_new
             self._samples_processed += n_new
             samples_processed_now = self._samples_processed

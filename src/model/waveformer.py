@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import json
 import math
 from functools import partial
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping
 
 import numpy as np
 import torch
@@ -15,7 +14,7 @@ import torch.nn.functional as F
 
 from src.kinematics.intent_mapping import CLASS_NAMES_6, IntentPoseMapper, intent_to_angles
 from src.model.base import BaseEMGModel
-from src.preprocess import preprocess_waveformer_window
+from src.model.waveformer_calibration import EPN612_CANONICAL_RMS, WaveFormerCalibrationMixin  # noqa: F401
 
 try:
     import pywt as _pywt
@@ -186,11 +185,12 @@ class WTConv2d(nn.Module):
         self.wt_filter = dec_filters
         self.iwt_filter = rec_filters
 
+        conv_pad: int | str = kernel_size // 2 if (int(kernel_size) % 2 == 1) else "same"
         self.base_conv = nn.Conv2d(
             self.in_channels,
             self.in_channels,
             kernel_size=kernel_size,
-            padding="same",
+            padding=conv_pad,
             stride=1,
             dilation=1,
             groups=self.in_channels,
@@ -204,7 +204,7 @@ class WTConv2d(nn.Module):
                     self.in_channels * 4,
                     self.in_channels * 4,
                     kernel_size=kernel_size,
-                    padding="same",
+                    padding=conv_pad,
                     stride=1,
                     dilation=1,
                     groups=self.in_channels * 4,
@@ -216,6 +216,26 @@ class WTConv2d(nn.Module):
         self.wavelet_scale = nn.ModuleList(
             [_ScaleModule([1, self.in_channels * 4, 1, 1], init_scale=0.1) for _ in range(self.wt_levels)]
         )
+
+    @torch.no_grad()
+    def fold_scales_inplace(self) -> None:
+        """Fold ``_ScaleModule`` weights into depthwise convolutions for zero-overhead inference."""
+        if isinstance(self.base_scale, _ScaleModule):
+            s_base = self.base_scale.weight.detach().reshape(-1)
+            self.base_conv.weight.mul_(s_base.view(-1, 1, 1, 1))
+            if self.base_conv.bias is not None:
+                self.base_conv.bias.mul_(s_base)
+            self.base_scale = nn.Identity()
+
+        for lvl in range(self.wt_levels):
+            sc = self.wavelet_scale[lvl]
+            conv = self.wavelet_convs[lvl]
+            if isinstance(sc, _ScaleModule):
+                s_lvl = sc.weight.detach().reshape(-1)
+                conv.weight.mul_(s_lvl.view(-1, 1, 1, 1))
+                if conv.bias is not None:
+                    conv.bias.mul_(s_lvl)
+                self.wavelet_scale[lvl] = nn.Identity()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x_ll_in_levels: list[torch.Tensor] = []
@@ -238,15 +258,13 @@ class WTConv2d(nn.Module):
             out_reshape = self.wavelet_scale[lvl](out_reshape)
             out_reshape = out_reshape.view(*dec_out.shape)
 
-            lf = out_reshape[:, :, 0, :, :]
+            curr_x_ll = out_reshape[:, :, 0, :, :]
             hf = out_reshape[:, :, 1:4, :, :]
             if self.highfreq_dropout > 0.0 and self.training:
                 hf = F.dropout(hf, p=self.highfreq_dropout, training=True)
 
-            dec_mod = torch.cat([lf.unsqueeze(2), hf], dim=2)
-            curr_x_ll = dec_mod[:, :, 0, :, :]
             x_ll_in_levels.append(curr_x_ll)
-            x_h_in_levels.append(dec_mod[:, :, 1:4, :, :])
+            x_h_in_levels.append(hf)
 
         next_x_ll: torch.Tensor | int = 0
         for lvl in reversed(range(self.wt_levels)):
@@ -338,10 +356,25 @@ class RotaryEmbedding(nn.Module):
         self._cached_seq_len: int = 0
         self._cached_cos: torch.Tensor | None = None
         self._cached_sin: torch.Tensor | None = None
+        self._static_cos: torch.Tensor | None = None
+        self._static_sin: torch.Tensor | None = None
+
+    def freeze_cache(self, seq_len: int, device: torch.device, dtype: torch.dtype) -> None:
+        cos_val, sin_val = self._get_cos_sin(seq_len, device, dtype)
+        self._static_cos = cos_val.detach().clone()
+        self._static_sin = sin_val.detach().clone()
 
     def _get_cos_sin(
         self, seq_len: int, device: torch.device, dtype: torch.dtype
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            self._static_cos is not None
+            and self._static_sin is not None
+            and self._static_cos.shape[2] >= seq_len
+            and self._static_cos.device == device
+            and self._static_cos.dtype == dtype
+        ):
+            return self._static_cos[:, :, :seq_len, :], self._static_sin[:, :, :seq_len, :]
         if (
             self._cached_cos is None
             or self._cached_sin is None
@@ -351,21 +384,20 @@ class RotaryEmbedding(nn.Module):
         ):
             pos = torch.arange(seq_len, dtype=torch.float32, device=device)
             freqs = pos[:, None] * self._inv_freq.to(device=device)[None, :]
-            self._cached_cos = torch.cos(freqs).to(dtype).unsqueeze(1).unsqueeze(1)
-            self._cached_sin = torch.sin(freqs).to(dtype).unsqueeze(1).unsqueeze(1)
+            self._cached_cos = torch.cos(freqs).to(dtype).unsqueeze(0).unsqueeze(0)
+            self._cached_sin = torch.sin(freqs).to(dtype).unsqueeze(0).unsqueeze(0)
             self._cached_seq_len = seq_len
-        return self._cached_cos[:seq_len], self._cached_sin[:seq_len]
+        return self._cached_cos[:, :, :seq_len, :], self._cached_sin[:, :, :seq_len, :]
 
     def forward(self, x: torch.Tensor, seq_len: int) -> torch.Tensor:
         b, h, n, d = x.shape
         cos_val, sin_val = self._get_cos_sin(seq_len, x.device, x.dtype)
 
-        x_reshape = x.permute(2, 0, 1, 3).reshape(n, b, h, d // 2, 2)
+        x_reshape = x.reshape(b, h, n, d // 2, 2)
         x_even, x_odd = x_reshape[..., 0], x_reshape[..., 1]
         x_even_out = x_even * cos_val - x_odd * sin_val
         x_odd_out = x_even * sin_val + x_odd * cos_val
-        x_out = torch.stack([x_even_out, x_odd_out], dim=-1).reshape(n, b, h, d)
-        return x_out.permute(1, 2, 0, 3)
+        return torch.stack((x_even_out, x_odd_out), dim=-1).reshape(b, h, n, d)
 
 
 class RoPEAttention(nn.Module):
@@ -527,6 +559,9 @@ class WaveFormer(nn.Module):
         self.norm = norm_layer(self.embed_dim)
         self.fc_norm = nn.LayerNorm(self.embed_dim, eps=1e-6)
         self.head = nn.Linear(self.embed_dim, self.num_classes)
+        self._static_pos_2d: torch.Tensor | None = None
+        self._cached_pos_2d: torch.Tensor | None = None
+        self._cached_pos_key: tuple[int, int, torch.device, torch.dtype] | None = None
         self.initialize_weights()
 
     def initialize_weights(self) -> None:
@@ -566,18 +601,16 @@ class WaveFormer(nn.Module):
             f"got {tuple(x.shape)}"
         )
 
-    def forward_features(self, x: torch.Tensor, pos_embed_y: torch.Tensor | None = None) -> torch.Tensor:
-        x_4d = self._prepare_input(x)
-        x = self.patch_embed(x_4d)
-        x = self.wavelet_conv(x)
-
-        bsz, dim, hp, wp = x.shape
-        if pos_embed_y is None:
-            y_ids = torch.arange(1, hp + 1, device=x.device, dtype=torch.long)
-            pos_y = self.pos_embed_y(y_ids.clamp(max=self.grid_height))
-            pos_y = pos_y.unsqueeze(1).expand(hp, wp, -1).unsqueeze(0).expand(bsz, -1, -1, -1)
-        else:
-            pos_y = self.pos_embed_y(pos_embed_y.clamp(max=self.grid_height))
+    def _build_pos_2d(
+        self,
+        hp: int,
+        wp: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        y_ids = torch.arange(1, hp + 1, device=device, dtype=torch.long)
+        pos_y = self.pos_embed_y(y_ids.clamp(max=self.grid_height))
+        pos_y = pos_y.unsqueeze(1).expand(hp, wp, -1).unsqueeze(0)
 
         if wp <= self.max_num_patches_x:
             pos_x_seq = self.pos_embed_x[:, 1 : 1 + wp, :]
@@ -585,8 +618,57 @@ class WaveFormer(nn.Module):
             pos_x_seq = F.interpolate(
                 self.pos_embed_x[:, 1:, :].transpose(1, 2), size=wp, mode="linear", align_corners=False
             ).transpose(1, 2)
-        pos_x = pos_x_seq.unsqueeze(1).expand(bsz, hp, wp, -1)
-        pos_2d = torch.cat([pos_y, pos_x], dim=-1).reshape(bsz, hp * wp, dim).to(dtype=x.dtype)
+        pos_x = pos_x_seq.unsqueeze(1).expand(1, hp, wp, -1)
+        return torch.cat([pos_y, pos_x], dim=-1).reshape(1, hp * wp, self.embed_dim).to(dtype=dtype)
+
+    def export_folded_copy(self) -> WaveFormer:
+        """Return an eval copy with ``WTConv2d`` scales folded and static positional/RoPE buffers frozen."""
+        import copy
+
+        model_copy = copy.deepcopy(self).eval()
+        model_copy.wavelet_conv.depthwise.fold_scales_inplace()
+        dev = model_copy.patch_embed.proj.weight.device
+        dtype = model_copy.patch_embed.proj.weight.dtype
+        hp, wp = model_copy.grid_height, model_copy.max_num_patches_x
+        model_copy._static_pos_2d = model_copy._build_pos_2d(hp=hp, wp=wp, device=dev, dtype=dtype).detach()
+        seq_len = 1 + hp * wp
+        for blk in model_copy.blocks:
+            blk.attn.rope_q.freeze_cache(seq_len=seq_len, device=dev, dtype=dtype)
+            blk.attn.rope_k.freeze_cache(seq_len=seq_len, device=dev, dtype=dtype)
+        return model_copy
+
+    def forward_features(self, x: torch.Tensor, pos_embed_y: torch.Tensor | None = None) -> torch.Tensor:
+        x_4d = self._prepare_input(x)
+        x = self.patch_embed(x_4d)
+        x = self.wavelet_conv(x)
+
+        bsz, dim, hp, wp = x.shape
+        if pos_embed_y is None:
+            if (
+                self._static_pos_2d is not None
+                and self._static_pos_2d.shape == (1, hp * wp, dim)
+                and self._static_pos_2d.device == x.device
+                and self._static_pos_2d.dtype == x.dtype
+            ):
+                pos_2d = self._static_pos_2d
+            elif not self.training and not torch.is_grad_enabled():
+                key = (hp, wp, x.device, x.dtype)
+                if self._cached_pos_2d is None or self._cached_pos_key != key:
+                    self._cached_pos_2d = self._build_pos_2d(hp=hp, wp=wp, device=x.device, dtype=x.dtype).detach()
+                    self._cached_pos_key = key
+                pos_2d = self._cached_pos_2d
+            else:
+                pos_2d = self._build_pos_2d(hp=hp, wp=wp, device=x.device, dtype=x.dtype)
+        else:
+            pos_y = self.pos_embed_y(pos_embed_y.clamp(max=self.grid_height))
+            if wp <= self.max_num_patches_x:
+                pos_x_seq = self.pos_embed_x[:, 1 : 1 + wp, :]
+            else:
+                pos_x_seq = F.interpolate(
+                    self.pos_embed_x[:, 1:, :].transpose(1, 2), size=wp, mode="linear", align_corners=False
+                ).transpose(1, 2)
+            pos_x = pos_x_seq.unsqueeze(1).expand(bsz, hp, wp, -1)
+            pos_2d = torch.cat([pos_y, pos_x], dim=-1).reshape(bsz, hp * wp, dim).to(dtype=x.dtype)
 
         x_tokens = x.flatten(2).transpose(1, 2) + pos_2d
         cls_token = self.cls_token.expand(bsz, -1, -1)
@@ -606,19 +688,6 @@ class WaveFormer(nn.Module):
         return self.head(self.fc_norm(emb))
 
 
-EPN612_CANONICAL_RMS: np.ndarray = np.array(
-    [
-        [1.7, 1.9, 2.6, 1.8, 1.5, 1.3, 1.3, 1.5],         # 0: Relax
-        [17.2, 15.8, 30.3, 31.8, 16.4, 9.5, 14.2, 16.7],  # 1: Open
-        [28.3, 28.6, 23.8, 28.2, 20.6, 11.7, 17.8, 26.8], # 2: Close
-        [26.1, 16.0, 18.5, 14.7, 10.5, 17.6, 30.1, 26.7], # 3: Wave-In
-        [10.0, 17.6, 36.7, 40.4, 23.4, 12.6, 9.6, 8.0],   # 4: Wave-Out
-        [11.3, 9.9, 18.5, 23.8, 18.2, 10.4, 16.3, 19.3],  # 5: Pinch
-    ],
-    dtype=np.float32,
-)
-
-
 def Waveformer_base(**kwargs: object) -> WaveFormer:
     defaults: dict[str, object] = {
         "embed_dim": 256,
@@ -634,7 +703,7 @@ def Waveformer_base(**kwargs: object) -> WaveFormer:
     return WaveFormer(**defaults)  # type: ignore[arg-type]
 
 
-class WaveFormerClassifier(BaseEMGModel):
+class WaveFormerClassifier(BaseEMGModel, WaveFormerCalibrationMixin):
     """Streaming WaveFormer 6-class classifier implementing the BaseEMGModel contract."""
 
     def __init__(
@@ -665,9 +734,7 @@ class WaveFormerClassifier(BaseEMGModel):
     ) -> None:
         super().__init__(channels=channels, targets=targets, window_size=window_size)
         self.num_classes = int(num_classes)
-        self.handles_normalization = True
-        self.is_waveformer = True
-        self.is_intent_classifier = True  # Enables worker's raw-buffer intent-step execution path
+        self.embed_dim = int(embed_dim)
         self.scale_divisor = float(scale_divisor)
         self.hand_choice = str(hand_choice)
         self.remove_dc = bool(remove_dc)
@@ -680,7 +747,7 @@ class WaveFormerClassifier(BaseEMGModel):
             window_size=self.window_size,
             patch_size=ps,
             input_channels=int(input_channels),
-            embed_dim=int(embed_dim),
+            embed_dim=self.embed_dim,
             depth=int(depth),
             num_heads=int(num_heads),
             mlp_ratio=float(mlp_ratio),
@@ -701,26 +768,13 @@ class WaveFormerClassifier(BaseEMGModel):
             torch.from_numpy(np.stack(canonical_list, axis=0)).to(dtype=torch.float32),
         )
 
-        self.last_intent_id: int = 0
-        self.last_intent_name: str = self.class_names[0]
-        self.last_class_probs: np.ndarray = np.full(self.num_classes, 1.0 / max(1, self.num_classes), dtype=np.float32)
-        self._ema_probs: np.ndarray | None = None
-
         self._cuda_graph: torch.cuda.CUDAGraph | None = None
         self._graph_static_in: torch.Tensor | None = None
         self._graph_static_out: torch.Tensor | None = None
         self._graph_static_emb: torch.Tensor | None = None
         self._graph_device: torch.device | None = None
 
-        self.is_user_calibrated: bool = False
-        self.calib_channel_perm: np.ndarray = np.arange(self.channels, dtype=np.int64)
-        self.calib_rest_rms: np.ndarray = np.full(self.channels, 2.0, dtype=np.float32)
-        self.calib_active_excursion: np.ndarray = np.full(self.channels, 25.0, dtype=np.float32)
-        self.calib_prototypes: np.ndarray | None = None
-        self.calib_epn_prior_prototypes: np.ndarray | None = None
-        self.calib_class_bias: np.ndarray = np.zeros(self.num_classes, dtype=np.float32)
-        self.calib_rest_mean_thresh: float = 0.17
-        self.calib_rest_max_thresh: float = 0.42
+        self._init_intent_calibration_state()
 
     def _invalidate_cuda_graph(self) -> None:
         self._cuda_graph = None
@@ -777,81 +831,19 @@ class WaveFormerClassifier(BaseEMGModel):
     def _forward_backbone_fast(self, x_t: torch.Tensor) -> torch.Tensor:
         return self._forward_backbone_with_emb_fast(x_t)[0]
 
-    def _align_raw_window_cw(self, raw_window: np.ndarray) -> np.ndarray:
-        arr = np.asarray(raw_window, dtype=np.float32)
-        if arr.ndim != 2:
-            raise ValueError(f"Expected 2D raw EMG window, got shape {arr.shape}")
-        if arr.shape[0] == self.channels:
-            w_cw = arr.copy()
-        elif arr.shape[1] == self.channels:
-            w_cw = arr.T.copy()
-        else:
-            raise ValueError(f"Neither axis matches channels={self.channels}: got {arr.shape}")
-        t_in = w_cw.shape[1]
-        if t_in < self.window_size:
-            pad = np.zeros((self.channels, self.window_size - t_in), dtype=np.float32)
-            w_cw = np.concatenate([pad, w_cw], axis=1)
-        elif t_in > self.window_size:
-            w_cw = w_cw[:, -self.window_size :]
-        if self.remove_dc:
-            w_cw = w_cw - np.mean(w_cw, axis=1, keepdims=True)
-        return w_cw.astype(np.float32, copy=False)
-
     @torch.no_grad()
-    def extract_multimodal_feature(
-        self,
-        raw_window: np.ndarray,
-        channel_perm: np.ndarray | None = None,
-        rest_rms: np.ndarray | None = None,
-        active_excursion: np.ndarray | None = None,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Compute L2-normalized spatial-wavelet feature vector ``(288,)`` for user-adapted matching."""
+    def _run_backbone_batch(self, x_nchw: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         self.eval()
-        perm = self.calib_channel_perm if channel_perm is None else np.asarray(channel_perm, dtype=np.int64)
-        b_c = self.calib_rest_rms if rest_rms is None else np.asarray(rest_rms, dtype=np.float32)
-        a_c = (
-            self.calib_active_excursion
-            if active_excursion is None
-            else np.asarray(active_excursion, dtype=np.float32)
-        )
-
-        w_cw = self._align_raw_window_cw(raw_window)
-        c_rms = np.sqrt(np.mean(w_cw * w_cw, axis=1)).astype(np.float32)
-        w_rot_cw = w_cw[perm, :]
-
-        emg_rot = preprocess_waveformer_window(
-            w_rot_cw,
-            scale_divisor=self.scale_divisor,
-            hand_choice=self.hand_choice,
-            remove_dc=self.remove_dc,
-        )
         dev = self.backbone.patch_embed.proj.weight.device
-        x_t = torch.from_numpy(emg_rot[np.newaxis, np.newaxis, ...]).to(device=dev, dtype=torch.float32)
-        logits_t, emb_t = self._forward_backbone_with_emb_fast(x_t)
-        logits_np = logits_t[0].detach().cpu().numpy().astype(np.float32)
-        emb_np = emb_t[0].detach().cpu().numpy().astype(np.float32)
-
-        e_norm = emb_np / (float(np.linalg.norm(emb_np)) + 1e-8)
-        u_raw = np.clip((c_rms - b_c) / np.maximum(a_c, 1.0), 0.0, 2.0)
-        u_rot = u_raw[perm].astype(np.float32)
-        u_dist = u_rot / (float(np.sum(u_rot)) + 1e-6)
-        c_rot = c_rms[perm].astype(np.float32)
-        l_norm = np.log1p(c_rot) / 4.0
-        n_norm = c_rot / (float(np.sum(c_rot)) + 1e-6)
-
-        vec = np.concatenate(
-            [e_norm * 1.0, u_rot * 0.9, u_dist * 1.8, l_norm * 0.8, n_norm * 1.8],
-            axis=0,
-        ).astype(np.float32)
-        vec = vec / (float(np.linalg.norm(vec)) + 1e-8)
-        return vec, u_rot, logits_np
-
-    def reset(self) -> None:
-        self.pose_mapper.reset()
-        self.last_intent_id = 0
-        self.last_intent_name = self.class_names[0]
-        self.last_class_probs = np.full(self.num_classes, 1.0 / max(1, self.num_classes), dtype=np.float32)
-        self._ema_probs = None
+        x_t = torch.from_numpy(np.ascontiguousarray(x_nchw, dtype=np.float32)).to(device=dev, dtype=torch.float32)
+        if x_t.shape[0] == 1:
+            logits_t, emb_t = self._forward_backbone_with_emb_fast(x_t)
+        else:
+            logits_t, emb_t = self.backbone.forward_with_embedding(x_t)
+        return (
+            logits_t.detach().cpu().numpy().astype(np.float32),
+            emb_t.detach().cpu().numpy().astype(np.float32),
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Map EMG batch ``(B, C, W)`` or ``(B, W, C)`` -> ``(B, 15)`` joint angles in ``[0, 180]``."""
@@ -891,6 +883,9 @@ class WaveFormerClassifier(BaseEMGModel):
         angles = probs @ self._canonical_angles_deg[:, : self.targets]
         return torch.clamp(angles, 0.0, 180.0).to(device=orig_device)
 
+    def reset(self) -> None:
+        WaveFormerCalibrationMixin.reset(self)
+
     @torch.no_grad()
     def predict_intent_step(
         self,
@@ -898,64 +893,18 @@ class WaveFormerClassifier(BaseEMGModel):
         step_increment: int | None = None,
         window_end_index: int | None = None,
     ) -> tuple[int, str, np.ndarray, np.ndarray, np.ndarray]:
-        """Classify a single raw Myo window ``(C, W)`` or ``(W, C)`` in <2 ms and map to 15-DOF/20-DOF."""
-        _ = (step_increment, window_end_index)
         self.eval()
-        dev = self.backbone.patch_embed.proj.weight.device
-
-        if self.is_user_calibrated and self.calib_prototypes is not None:
-            vec, u_rot, _ = self.extract_multimodal_feature(raw_window)
-            sims = (self.calib_prototypes @ vec) + self.calib_class_bias[: self.calib_prototypes.shape[0]]
-            is_rest = (
-                float(np.mean(u_rot)) < self.calib_rest_mean_thresh
-                and float(np.max(u_rot)) < self.calib_rest_max_thresh
-            )
-            if is_rest:
-                logits = np.full(self.num_classes, -2.0, dtype=np.float32)
-                logits[0] = 6.0
-            else:
-                logits = (sims * 16.0).astype(np.float32)
-        else:
-            emg_cw = preprocess_waveformer_window(
-                raw_window,
-                scale_divisor=self.scale_divisor,
-                hand_choice=self.hand_choice,
-                remove_dc=self.remove_dc,
-            )
-            if emg_cw.shape[1] < self.window_size:
-                pad = np.zeros((self.channels, self.window_size - emg_cw.shape[1]), dtype=np.float32)
-                emg_cw = np.concatenate([pad, emg_cw], axis=1)
-            elif emg_cw.shape[1] > self.window_size:
-                emg_cw = emg_cw[:, -self.window_size :]
-
-            x_t = torch.from_numpy(emg_cw[np.newaxis, np.newaxis, ...]).to(device=dev, dtype=torch.float32)
-            logits = self._forward_backbone_fast(x_t)[0].detach().cpu().numpy()
-
-        shifted = logits - np.max(logits)
-        exp_l = np.exp(shifted)
-        raw_probs = (exp_l / np.maximum(np.sum(exp_l), 1e-12)).astype(np.float32)
-
-        if self._ema_probs is None or self.prob_ema_alpha >= 1.0:
-            smoothed_probs = raw_probs
-        else:
-            a = self.prob_ema_alpha
-            smoothed_probs = (a * raw_probs + (1.0 - a) * self._ema_probs).astype(np.float32)
-            smoothed_probs = smoothed_probs / max(float(np.sum(smoothed_probs)), 1e-12)
-
-        self._ema_probs = smoothed_probs
-        intent_id = int(np.argmax(smoothed_probs))
-        intent_name = self.class_names[intent_id] if intent_id < len(self.class_names) else str(intent_id)
-        angles_deg, controls = self.pose_mapper.step(intent_id)
-
-        self.last_intent_id = intent_id
-        self.last_intent_name = intent_name
-        self.last_class_probs = smoothed_probs
-        return intent_id, intent_name, smoothed_probs, angles_deg, controls
+        return WaveFormerCalibrationMixin.predict_intent_step(
+            self,
+            raw_window,
+            step_increment=step_increment,
+            window_end_index=window_end_index,
+        )
 
     @torch.no_grad()
     def predict_window(self, window: np.ndarray) -> np.ndarray:
-        _, _, _, angles_deg, _ = self.predict_intent_step(window)
-        return angles_deg
+        self.eval()
+        return WaveFormerCalibrationMixin.predict_window(self, window)
 
     def load_pretrained_weights(
         self,
@@ -996,6 +945,7 @@ class WaveFormerClassifier(BaseEMGModel):
             ):
                 self.window_size = ckpt_win
                 self.num_classes = ckpt_classes
+                self.embed_dim = ckpt_dim
                 self.backbone = WaveFormer(
                     channels=int(args_dict.get("channels", self.channels)),
                     num_classes=ckpt_classes,
@@ -1037,288 +987,3 @@ class WaveFormerClassifier(BaseEMGModel):
         self._invalidate_cuda_graph()
 
         return ckpt if isinstance(ckpt, dict) else {}
-
-    def _slice_class_windows(self, raw_data: Sequence[np.ndarray] | np.ndarray) -> list[np.ndarray]:
-        if isinstance(raw_data, (list, tuple)):
-            chunks_cw: list[np.ndarray] = []
-            for item in raw_data:
-                arr = np.asarray(item, dtype=np.float32)
-                if arr.ndim != 2:
-                    continue
-                if arr.shape[0] == self.channels:
-                    chunks_cw.append(arr)
-                elif arr.shape[1] == self.channels:
-                    chunks_cw.append(arr.T)
-            if not chunks_cw:
-                return []
-            seq_cw = np.concatenate(chunks_cw, axis=1)
-        else:
-            arr = np.asarray(raw_data, dtype=np.float32)
-            if arr.ndim != 2:
-                return []
-            if arr.shape[0] == self.channels:
-                seq_cw = arr
-            elif arr.shape[1] == self.channels:
-                seq_cw = arr.T
-            else:
-                raise ValueError(f"Neither axis matches channels={self.channels}: got shape {arr.shape}")
-
-        if seq_cw.shape[1] >= max(300, self.window_size + 60):
-            seq_cw = seq_cw[:, 60:]
-
-        t_len = seq_cw.shape[1]
-        if t_len == 0:
-            return []
-        if t_len < self.window_size:
-            reps = (self.window_size // t_len) + 1
-            w = np.tile(seq_cw, (1, reps))[:, : self.window_size].astype(np.float32)
-            if self.remove_dc:
-                w = w - np.mean(w, axis=1, keepdims=True)
-            return [w]
-
-        windows: list[np.ndarray] = []
-        for s in range(0, t_len - self.window_size + 1, 20):
-            w = seq_cw[:, s : s + self.window_size].astype(np.float32)
-            if self.remove_dc:
-                w = w - np.mean(w, axis=1, keepdims=True)
-            windows.append(w)
-        return windows
-
-    def _synthesize_epn_prior_prototype(
-        self,
-        class_id: int,
-        perm: np.ndarray,
-        rest_rms: np.ndarray,
-        active_excursion: np.ndarray,
-    ) -> np.ndarray:
-        c_idx = int(class_id) % len(EPN612_CANONICAL_RMS)
-        c_e = EPN612_CANONICAL_RMS[c_idx][: self.channels]
-        inv_perm = np.argsort(perm)
-        u_e = np.clip((c_e - 1.6) / 28.0, 0.0, 2.0)
-        c_user_sim = rest_rms + u_e[inv_perm] * active_excursion
-
-        t_ax = np.arange(self.window_size, dtype=np.float32) / 200.0
-        rng = np.random.default_rng(2025 + c_idx)
-        feats: list[np.ndarray] = []
-        for _ in range(6):
-            w = np.zeros((self.channels, self.window_size), dtype=np.float32)
-            for ch in range(self.channels):
-                freqs = rng.uniform(22.0, 82.0, size=6)
-                phases = rng.uniform(0.0, 2.0 * np.pi, size=6)
-                sig = np.mean(np.sin(2.0 * np.pi * freqs[:, None] * t_ax[None, :] + phases[:, None]), axis=0)
-                sig = sig - float(np.mean(sig))
-                sig = sig / max(float(np.sqrt(np.mean(sig * sig))), 1e-6)
-                w[ch] = sig * c_user_sim[ch]
-            vec, _, _ = self.extract_multimodal_feature(
-                w,
-                channel_perm=perm,
-                rest_rms=rest_rms,
-                active_excursion=active_excursion,
-            )
-            feats.append(vec)
-        proto = np.mean(np.stack(feats, axis=0), axis=0).astype(np.float32)
-        proto /= float(np.linalg.norm(proto)) + 1e-8
-        return proto
-
-    def fit_user_calibration(
-        self,
-        class_segments: Mapping[int, Sequence[np.ndarray] | np.ndarray],
-        epn_prior_prototypes: np.ndarray | None = None,
-    ) -> dict[str, Any]:
-        """Adapt pod rotation, per-pod baseline/gain, and 6-class prototypes to the live wearer."""
-        if epn_prior_prototypes is not None:
-            self.calib_epn_prior_prototypes = np.asarray(epn_prior_prototypes, dtype=np.float32).copy()
-
-        class_windows: dict[int, list[np.ndarray]] = {}
-        class_med_rms: dict[int, np.ndarray] = {}
-        for c_id in range(self.num_classes):
-            seg = class_segments.get(c_id)
-            if seg is None:
-                continue
-            wins = self._slice_class_windows(seg)
-            if not wins:
-                continue
-            class_windows[c_id] = wins
-            rms_mat = np.stack([np.sqrt(np.mean(w * w, axis=1)) for w in wins], axis=0)
-            class_med_rms[c_id] = np.median(rms_mat, axis=0).astype(np.float32)
-
-        if not class_windows:
-            raise ValueError("Calibration received no valid EMG windows across any gesture class.")
-
-        if 0 in class_med_rms:
-            b_c = np.maximum(class_med_rms[0], 1.0).astype(np.float32)
-        else:
-            all_meds = np.stack(list(class_med_rms.values()), axis=0)
-            b_c = np.maximum(np.min(all_meds, axis=0) * 0.6, 2.0).astype(np.float32)
-
-        active_ids = [c for c in class_med_rms if c > 0]
-        if active_ids:
-            active_med_mat = np.stack([class_med_rms[c] for c in active_ids], axis=0)
-            max_med = np.max(active_med_mat, axis=0)
-            a_c = np.maximum(max_med - b_c, 5.0).astype(np.float32)
-        else:
-            a_c = np.full(self.channels, 25.0, dtype=np.float32)
-
-        ext_vecs = [
-            np.clip((class_med_rms[c] - b_c) / a_c, 0.0, 2.0) for c in (1, 4) if c in class_med_rms
-        ]
-        flx_vecs = [
-            np.clip((class_med_rms[c] - b_c) / a_c, 0.0, 2.0) for c in (2, 3) if c in class_med_rms
-        ]
-        u_ext = np.mean(np.stack(ext_vecs, axis=0), axis=0) if ext_vecs else None
-        u_flx = np.mean(np.stack(flx_vecs, axis=0), axis=0) if flx_vecs else None
-
-        epn_ext_dir = (EPN612_CANONICAL_RMS[1][: self.channels] - EPN612_CANONICAL_RMS[0][: self.channels]).astype(
-            np.float32
-        )
-        epn_flx_dir = (
-            0.5 * (EPN612_CANONICAL_RMS[2][: self.channels] + EPN612_CANONICAL_RMS[3][: self.channels])
-            - EPN612_CANONICAL_RMS[0][: self.channels]
-        ).astype(np.float32)
-
-        best_shift = 0
-        best_score = -1e9
-        base_idx = np.arange(self.channels, dtype=np.int64)
-        for sh in range(self.channels):
-            cand_perm = np.roll(base_idx, sh)
-            score = 0.0
-            if u_ext is not None:
-                v_e = u_ext[cand_perm]
-                v_e = v_e / (float(np.linalg.norm(v_e)) + 1e-8)
-                e_dir = epn_ext_dir / (float(np.linalg.norm(epn_ext_dir)) + 1e-8)
-                score += float(np.dot(v_e, e_dir))
-            if u_flx is not None:
-                v_f = u_flx[cand_perm]
-                v_f = v_f / (float(np.linalg.norm(v_f)) + 1e-8)
-                f_dir = epn_flx_dir / (float(np.linalg.norm(epn_flx_dir)) + 1e-8)
-                score += float(np.dot(v_f, f_dir))
-            if score > best_score:
-                best_score = score
-                best_shift = sh
-
-        perm = np.roll(base_idx, best_shift).astype(np.int64)
-        sample_vec, _, _ = self.extract_multimodal_feature(
-            next(iter(class_windows.values()))[0],
-            channel_perm=perm,
-            rest_rms=b_c,
-            active_excursion=a_c,
-        )
-        feat_dim = int(sample_vec.shape[0])
-        p_mat = np.zeros((self.num_classes, feat_dim), dtype=np.float32)
-        bias = np.zeros(self.num_classes, dtype=np.float32)
-
-        for c_id in range(self.num_classes):
-            if c_id in class_windows:
-                vecs = [
-                    self.extract_multimodal_feature(w, channel_perm=perm, rest_rms=b_c, active_excursion=a_c)[0]
-                    for w in class_windows[c_id]
-                ]
-                proto = np.mean(np.stack(vecs, axis=0), axis=0).astype(np.float32)
-                bias[c_id] = 0.0
-            elif self.calib_epn_prior_prototypes is not None and c_id < len(self.calib_epn_prior_prototypes):
-                proto = self.calib_epn_prior_prototypes[c_id].astype(np.float32).copy()
-                bias[c_id] = -0.025 if c_id > 0 else 0.0
-            elif self.calib_prototypes is not None and c_id < len(self.calib_prototypes):
-                proto = self.calib_prototypes[c_id].astype(np.float32).copy()
-                bias[c_id] = -0.025 if c_id > 0 else 0.0
-            else:
-                proto = self._synthesize_epn_prior_prototype(c_id, perm=perm, rest_rms=b_c, active_excursion=a_c)
-                bias[c_id] = -0.025 if c_id > 0 else 0.0
-            proto /= float(np.linalg.norm(proto)) + 1e-8
-            p_mat[c_id] = proto
-
-        self.calib_channel_perm = perm
-        self.calib_rest_rms = b_c
-        self.calib_active_excursion = a_c
-        self.calib_prototypes = p_mat
-        self.calib_class_bias = bias
-        self.is_user_calibrated = True
-        self.reset()
-
-        ext_pod = int(np.argmax(u_ext)) if u_ext is not None else 0
-        flex_pod = int(np.argmax(u_flx)) if u_flx is not None else 0
-        return {
-            "extensor_pod": ext_pod + 1,
-            "flexor_pod": flex_pod + 1,
-            "channel_perm": perm.tolist(),
-            "calibrated_classes": sorted(class_windows.keys()),
-        }
-
-    def clear_calibration(self) -> None:
-        self.is_user_calibrated = False
-        self.calib_channel_perm = np.arange(self.channels, dtype=np.int64)
-        self.calib_rest_rms = np.full(self.channels, 2.0, dtype=np.float32)
-        self.calib_active_excursion = np.full(self.channels, 25.0, dtype=np.float32)
-        self.calib_prototypes = None
-        self.calib_class_bias = np.zeros(self.num_classes, dtype=np.float32)
-        self.reset()
-
-    def save_calibration(self, path: str | Path) -> Path:
-        if not self.is_user_calibrated or self.calib_prototypes is None:
-            raise ValueError("Cannot save calibration before user calibration has been fitted.")
-        out_path = Path(path)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        payload: dict[str, Any] = {
-            "version": 1,
-            "channels": int(self.channels),
-            "num_classes": int(self.num_classes),
-            "window_size": int(self.window_size),
-            "channel_perm": self.calib_channel_perm.astype(int).tolist(),
-            "rest_rms": self.calib_rest_rms.astype(float).tolist(),
-            "active_excursion": self.calib_active_excursion.astype(float).tolist(),
-            "prototypes": self.calib_prototypes.astype(float).tolist(),
-            "epn_prior_prototypes": (
-                self.calib_epn_prior_prototypes.astype(float).tolist()
-                if self.calib_epn_prior_prototypes is not None
-                else None
-            ),
-            "class_bias": self.calib_class_bias.astype(float).tolist(),
-            "rest_mean_thresh": float(self.calib_rest_mean_thresh),
-            "rest_max_thresh": float(self.calib_rest_max_thresh),
-        }
-        with open(out_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2)
-        return out_path
-
-    def load_calibration(self, path: str | Path) -> bool:
-        in_path = Path(path)
-        if not in_path.is_file():
-            return False
-        with open(in_path, "r", encoding="utf-8") as f:
-            payload = json.load(f)
-        if not isinstance(payload, dict):
-            return False
-        if int(payload.get("channels", self.channels)) != self.channels:
-            return False
-        if int(payload.get("num_classes", self.num_classes)) != self.num_classes:
-            return False
-        protos = np.asarray(payload.get("prototypes", []), dtype=np.float32)
-        if protos.ndim != 2 or protos.shape[0] != self.num_classes:
-            return False
-        perm = np.asarray(payload.get("channel_perm", list(range(self.channels))), dtype=np.int64)
-        rest_rms = np.asarray(payload.get("rest_rms", [2.0] * self.channels), dtype=np.float32)
-        active_exc = np.asarray(payload.get("active_excursion", [25.0] * self.channels), dtype=np.float32)
-        bias = np.asarray(payload.get("class_bias", [0.0] * self.num_classes), dtype=np.float32)
-        if perm.shape != (self.channels,) or rest_rms.shape != (self.channels,) or active_exc.shape != (self.channels,):
-            return False
-
-        protos = protos / (np.linalg.norm(protos, axis=1, keepdims=True) + 1e-8)
-        prior_raw = payload.get("epn_prior_prototypes")
-        if prior_raw is not None:
-            prior_arr = np.asarray(prior_raw, dtype=np.float32)
-            if prior_arr.shape == protos.shape:
-                self.calib_epn_prior_prototypes = prior_arr
-        self.calib_channel_perm = perm
-        self.calib_rest_rms = rest_rms
-        self.calib_active_excursion = np.maximum(active_exc, 1.0)
-        self.calib_prototypes = protos
-        self.calib_class_bias = (
-            bias[: self.num_classes]
-            if bias.shape[0] >= self.num_classes
-            else np.zeros(self.num_classes, dtype=np.float32)
-        )
-        self.calib_rest_mean_thresh = float(payload.get("rest_mean_thresh", self.calib_rest_mean_thresh))
-        self.calib_rest_max_thresh = float(payload.get("rest_max_thresh", self.calib_rest_max_thresh))
-        self.is_user_calibrated = True
-        self.reset()
-        return True

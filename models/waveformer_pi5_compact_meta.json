@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "arch": "waveformer",
+  "channels": 8,
+  "targets": 15,
+  "num_classes": 6,
+  "window_size": 100,
+  "patch_size": [
+    1,
+    20
+  ],
+  "embed_dim": 128,
+  "scale_divisor": 128.0,
+  "hand_choice": "right",
+  "remove_dc": true,
+  "class_names": [
+    "Relax",
+    "Open",
+    "Close",
+    "Wave-In",
+    "Wave-Out",
+    "Pinch"
+  ],
+  "prob_ema_alpha": 0.55,
+  "transition_alpha": 0.35,
+  "fp32_onnx": "waveformer_pi5_compact_fp32.onnx",
+  "int8_onnx": "waveformer_pi5_compact_int8.onnx"
+}
