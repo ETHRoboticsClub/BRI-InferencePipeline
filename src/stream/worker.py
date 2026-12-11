@@ -3,23 +3,25 @@
 from __future__ import annotations
 
 import collections
+import contextlib
 import dataclasses
 import logging
 import pathlib
 import socket
 import threading
 import time
-from typing import Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 import numpy as np
-import torch
 import yaml
 
 from src.kinematics.mapping import map_angles_to_controls
 from src.kinematics.udp_sender import UDPSender
-from src.model.model import Model, build_model_from_config
 from src.preprocess import Preprocess
 from src.stream.ring_buffer import EMGRingBuffer
+
+if TYPE_CHECKING:
+    import torch
 
 logger = logging.getLogger(__name__)
 
@@ -190,7 +192,7 @@ class StreamingInferenceWorker:
     def __init__(
         self,
         ring_buffer: EMGRingBuffer,
-        model: torch.nn.Module | None = None,
+        model: Any | None = None,
         preprocessor: Preprocess | None = None,
         udp_sender: UDPSender | None = None,
         params: dict[str, Any] | None = None,
@@ -239,14 +241,28 @@ class StreamingInferenceWorker:
         self.drop_backlog = bool(drop_backlog)
         self.pop_timeout = float(pop_timeout)
         self.step_callback = step_callback
-        if device is None or str(device).lower() == "auto":
-            resolved_device = "cuda" if torch.cuda.is_available() else "cpu"
+        is_intent = (
+            model is not None
+            and bool(getattr(model, "is_intent_classifier", False))
+            and hasattr(model, "predict_intent_step")
+        )
+        is_onnx_runtime = model is not None and hasattr(model, "session")
+
+        if is_onnx_runtime:
+            self.device: Any = "cpu"
         else:
-            resolved_device = device
-        self.device = torch.device(resolved_device)
+            import torch
+
+            if device is None or str(device).lower() == "auto":
+                resolved_device = "cuda" if torch.cuda.is_available() else "cpu"
+            else:
+                resolved_device = device
+            self.device = torch.device(resolved_device)
 
         if preprocessor is not None:
-            self.preprocessor = preprocessor
+            self.preprocessor: Preprocess | None = preprocessor
+        elif is_intent and is_onnx_runtime:
+            self.preprocessor = None
         else:
             self.preprocessor = Preprocess(
                 fs=self.fs,
@@ -258,6 +274,8 @@ class StreamingInferenceWorker:
         if model is not None:
             self.model = model
         else:
+            from src.model.model import Model, build_model_from_config
+
             if isinstance(self.params, dict) and (
                 str(self.params.get("model", {}).get("arch", "waveformer")).lower() == "waveformer"
             ):
@@ -273,7 +291,13 @@ class StreamingInferenceWorker:
         self.model.to(self.device)
         self.model.eval()
         if hasattr(self.model, "predict_intent_step"):
-            with torch.no_grad():
+            if is_onnx_runtime:
+                ctx = contextlib.nullcontext()
+            else:
+                import torch
+
+                ctx = torch.no_grad()
+            with ctx:
                 self.model.predict_intent_step(
                     np.zeros((self.channels, self.window_size), dtype=np.float32)
                 )
@@ -477,7 +501,8 @@ class StreamingInferenceWorker:
 
     def reset(self) -> None:
         with self._state_lock:
-            self.preprocessor.reset_state()
+            if self.preprocessor is not None:
+                self.preprocessor.reset_state()
             if hasattr(self.model, "reset") and callable(self.model.reset):
                 self.model.reset()
             self._raw_buffer.fill(0.0)
@@ -508,6 +533,8 @@ class StreamingInferenceWorker:
         if hasattr(self.model, "predict_window") and callable(self.model.predict_window):
             angles = self.model.predict_window(window)
             return np.clip(np.asarray(angles, dtype=np.float32).reshape(-1), 0.0, 180.0)
+
+        import torch
 
         with torch.no_grad():
             x = torch.from_numpy(window[np.newaxis, ...].astype(np.float32)).to(self.device)
@@ -561,6 +588,14 @@ class StreamingInferenceWorker:
             getattr(self.model, "is_intent_classifier", False) and hasattr(self.model, "predict_intent_step")
         )
         if not is_intent_classifier:
+            if self.preprocessor is None:
+                prep_cfg = self.params.get("preprocessing", {})
+                self.preprocessor = Preprocess(
+                    fs=self.fs,
+                    bandpass=prep_cfg.get("bandpass", [15, 95]),
+                    notch=prep_cfg.get("notch", 50),
+                    channels=self.channels,
+                )
             norm_chunk = self._normalize_chunk(chunk)
             filtered_chunk = self.preprocessor.filter_chunk(norm_chunk)
 

@@ -30,8 +30,6 @@ from src.model.loader import (  # noqa: E402
     resolve_calibration_path,
     resolve_default_weights_path,
 )
-from src.model.model import Model  # noqa: E402
-from src.preprocess import Preprocess  # noqa: E402
 from src.stream.ble_myo import BleMyoClient  # noqa: E402
 from src.stream.mock_myo import MockMyoStreamer  # noqa: E402
 from src.stream.ring_buffer import EMGRingBuffer  # noqa: E402
@@ -305,6 +303,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
         else:
             logger.warning("Weights file not found at %s. Running with initialized weights.", weights_path)
     else:
+        from src.model.model import Model
+
         model = Model(
             channels=channels, targets=int(model_cfg.get("targets", 15)), window_size=window_size, params=config
         )
@@ -332,13 +332,18 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
     model.eval()
 
-    # 3. Initialize Preprocessor
-    preprocessor = Preprocess(
-        fs=fs,
-        bandpass=bandpass,
-        notch=notch,
-        channels=channels,
-    )
+    # 3. Initialize Preprocessor (skipped for torch-free ONNX intent classifiers)
+    if getattr(model, "is_intent_classifier", False) and hasattr(model, "session"):
+        preprocessor = None
+    else:
+        from src.preprocess import Preprocess
+
+        preprocessor = Preprocess(
+            fs=fs,
+            bandpass=bandpass,
+            notch=notch,
+            channels=channels,
+        )
 
     # 4. Initialize Ring Buffer & UDP Sender
     ring_buffer = EMGRingBuffer(capacity=max(2000, model.window_size * 2), channels=channels)

@@ -1,9 +1,15 @@
 """Causal and batch digital signal preprocessing for sEMG channels."""
 
-from typing import Sequence
+from typing import Any, Sequence
 
 import numpy as np
-from scipy import signal
+
+
+def _get_scipy_signal() -> Any:
+    """Lazily import scipy.signal so WaveFormer edge inference stays scipy-free."""
+    from scipy import signal
+
+    return signal
 
 
 class Preprocess:
@@ -24,6 +30,7 @@ class Preprocess:
         self.notch_q = notch_q
         self.channels = channels
 
+        signal = _get_scipy_signal()
         self.notch = signal.tf2sos(*signal.iirnotch(notch, Q=notch_q, fs=fs))
         self.bandpass = signal.butter(4, bandpass, btype="bandpass", fs=fs, output="sos")
 
@@ -39,6 +46,7 @@ class Preprocess:
 
     def set_bands(self, bands: Sequence[tuple[float, float]]) -> None:
         """Update the 3-band filter bank cutoffs and reset band filter states."""
+        signal = _get_scipy_signal()
         self.bands = tuple((float(b[0]), float(b[1])) for b in bands)
         self.sos_bands = [signal.butter(4, b, btype="bandpass", fs=self.fs, output="sos") for b in self.bands]
         self.reset_state(channels=self.channels)
@@ -67,8 +75,8 @@ class Preprocess:
         if self.zi_notch is None or self.zi_bandpass is None or self.channels != num_channels:
             self.reset_state(channels=num_channels)
 
-        notch_out, self.zi_notch = signal.sosfilt(self.notch, emg, axis=-1, zi=self.zi_notch)
-        bp_out, self.zi_bandpass = signal.sosfilt(self.bandpass, notch_out, axis=-1, zi=self.zi_bandpass)
+        notch_out, self.zi_notch = _get_scipy_signal().sosfilt(self.notch, emg, axis=-1, zi=self.zi_notch)
+        bp_out, self.zi_bandpass = _get_scipy_signal().sosfilt(self.bandpass, notch_out, axis=-1, zi=self.zi_bandpass)
 
         out = bp_out.astype(np.float32)
         return out[:, 0] if is_1d else out
@@ -84,6 +92,7 @@ class Preprocess:
         if self.zi_notch_bands is None or self.zi_bands is None or self.channels != num_channels:
             self.reset_state(channels=num_channels)
 
+        signal = _get_scipy_signal()
         notch_out, self.zi_notch_bands = signal.sosfilt(self.notch, emg, axis=-1, zi=self.zi_notch_bands)
         band_outputs = []
         for i, sos in enumerate(self.sos_bands):
@@ -95,6 +104,7 @@ class Preprocess:
 
     def __call__(self, emg: np.ndarray) -> np.ndarray:
         """Offline batch filter raw EMG sampled at self.fs."""
+        signal = _get_scipy_signal()
         emg_arr = np.asarray(emg, dtype=np.float64)
         notch_out = signal.sosfilt(self.notch, emg_arr, axis=-1)
         bp_out = signal.sosfilt(self.bandpass, notch_out, axis=-1)

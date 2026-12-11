@@ -1,0 +1,4 @@
+numpy>=1.24
+onnxruntime>=1.18
+bleak>=0.21.0
+pyyaml>=6.0

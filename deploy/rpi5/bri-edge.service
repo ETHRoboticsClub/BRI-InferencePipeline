@@ -1,0 +1,24 @@
+[Unit]
+Description=BRI WaveFormer INT8 sEMG Edge Inference (Myo BLE -> UDP Shadow Hand)
+After=network-online.target bluetooth.target
+Wants=network-online.target bluetooth.target
+
+[Service]
+Type=simple
+User=bri_rpi
+WorkingDirectory=/home/bri_rpi/bri_edge
+Environment="OMP_NUM_THREADS=4"
+Environment="OPENBLAS_NUM_THREADS=1"
+Environment="MKL_NUM_THREADS=1"
+Environment="NUMEXPR_NUM_THREADS=1"
+Environment="PYTHONUNBUFFERED=1"
+Environment="LAPTOP_IP=192.168.137.1"
+Environment="UDP_PORT=5005"
+Environment="ORT_THREADS=4"
+ExecStart=/home/bri_rpi/bri_edge/run_pi5.sh
+Restart=on-failure
+RestartSec=3
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target
