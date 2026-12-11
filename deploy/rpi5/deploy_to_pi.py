@@ -21,6 +21,8 @@ PI5_BUNDLE_ENTRIES: tuple[tuple[str, str, int, bool], ...] = (
     # (local_rel_path, archive_rel_path, mode, required)
     ("requirements-pi5.txt", "requirements-pi5.txt", 0o644, True),
     ("scripts/run_pi5_edge.py", "scripts/run_pi5_edge.py", 0o755, True),
+    ("scripts/run_pi5_ros2.py", "scripts/run_pi5_ros2.py", 0o755, True),
+    ("scripts/run_pi5_ros2_calibration.py", "scripts/run_pi5_ros2_calibration.py", 0o755, True),
     ("src/__init__.py", "src/__init__.py", 0o644, True),
     ("src/preprocess.py", "src/preprocess.py", 0o644, True),
     ("src/params.yaml", "src/params.yaml", 0o644, True),
@@ -32,6 +34,8 @@ PI5_BUNDLE_ENTRIES: tuple[tuple[str, str, int, bool], ...] = (
     ("src/model/loader.py", "src/model/loader.py", 0o644, True),
     ("src/model/waveformer_calibration.py", "src/model/waveformer_calibration.py", 0o644, True),
     ("src/model/waveformer_onnx.py", "src/model/waveformer_onnx.py", 0o644, True),
+    ("src/ros2/__init__.py", "src/ros2/__init__.py", 0o644, True),
+    ("src/ros2/bridge.py", "src/ros2/bridge.py", 0o644, True),
     ("src/stream/__init__.py", "src/stream/__init__.py", 0o644, True),
     ("src/stream/ring_buffer.py", "src/stream/ring_buffer.py", 0o644, True),
     ("src/stream/ble_myo.py", "src/stream/ble_myo.py", 0o644, True),
@@ -41,6 +45,9 @@ PI5_BUNDLE_ENTRIES: tuple[tuple[str, str, int, bool], ...] = (
     ("models/waveformer_pi5_compact_meta.json", "models/waveformer_pi5_compact_meta.json", 0o644, True),
     ("models/waveformer_calib_d128_w100.json", "models/waveformer_calib_d128_w100.json", 0o644, False),
     ("deploy/rpi5/run_pi5.sh", "run_pi5.sh", 0o755, True),
+    ("deploy/rpi5/run_pi5_ros2.sh", "run_pi5_ros2.sh", 0o755, True),
+    ("deploy/rpi5/calibrate_pi5_ros2.sh", "calibrate_pi5_ros2.sh", 0o755, True),
+    ("deploy/rpi5/waveformer_pi.launch.py", "waveformer_pi.launch.py", 0o644, True),
     ("deploy/rpi5/bri-edge.service", "bri-edge.service", 0o644, True),
 )
 
@@ -131,7 +138,8 @@ def deploy_via_paramiko(
 
         extract_cmd = (
             f"cd '{resolved_dir}' && tar -xzf .bundle.tar.gz && rm -f .bundle.tar.gz "
-            f"&& chmod +x run_pi5.sh scripts/run_pi5_edge.py"
+            f"&& chmod +x run_pi5.sh run_pi5_ros2.sh calibrate_pi5_ros2.sh "
+            f"scripts/run_pi5_edge.py scripts/run_pi5_ros2.py scripts/run_pi5_ros2_calibration.py"
         )
         _ssh_exec_paramiko(client, extract_cmd)
         print(f"[DEPLOY] Extracted minimal bundle into {user}@{pi_host}:{resolved_dir}")
@@ -154,8 +162,8 @@ def deploy_via_paramiko(
         if run_benchmark:
             bench_cmd = (
                 f"cd '{resolved_dir}' && "
-                f"LAPTOP_IP='{laptop_ip}' OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 "
-                f".venv/bin/python scripts/run_pi5_edge.py --benchmark 200 --no-udp --threads 2"
+                f"LAPTOP_IP='{laptop_ip}' OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 "
+                f".venv/bin/python scripts/run_pi5_edge.py --benchmark 200 --no-udp --threads 4"
             )
             _, b_out, b_err = _ssh_exec_paramiko(client, bench_cmd)
             print(b_out.strip())
@@ -187,7 +195,9 @@ def deploy_via_openssh(
         raise RuntimeError("Neither paramiko nor OpenSSH `ssh` executable is available.")
 
     remote_script = (
-        f"mkdir -p {remote_dir} && cd {remote_dir} && tar -xzf - && chmod +x run_pi5.sh scripts/run_pi5_edge.py"
+        f"mkdir -p {remote_dir} && cd {remote_dir} && tar -xzf - "
+        "&& chmod +x run_pi5.sh run_pi5_ros2.sh calibrate_pi5_ros2.sh "
+        "scripts/run_pi5_edge.py scripts/run_pi5_ros2.py scripts/run_pi5_ros2_calibration.py"
     )
     if setup_venv:
         remote_script += (
@@ -198,8 +208,8 @@ def deploy_via_openssh(
         )
     if run_benchmark:
         remote_script += (
-            f" && LAPTOP_IP={laptop_ip} OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 "
-            ".venv/bin/python scripts/run_pi5_edge.py --benchmark 200 --no-udp --threads 2"
+            f" && LAPTOP_IP={laptop_ip} OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 "
+            ".venv/bin/python scripts/run_pi5_edge.py --benchmark 200 --no-udp --threads 4"
         )
     if check_ble:
         remote_script += " && groups && (bluetoothctl show || true)"
@@ -216,7 +226,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Package and deploy the minimal WaveFormer INT8 edge runtime to Raspberry Pi 5.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("--pi-host", type=str, default="192.168.137.236", help="Raspberry Pi 5 IP or hostname.")
+    parser.add_argument("--pi-host", type=str, default="192.168.137.158", help="Raspberry Pi 5 IP or hostname.")
     parser.add_argument("--user", type=str, default="bri_rpi", help="SSH username on Raspberry Pi 5.")
     parser.add_argument(
         "--password",

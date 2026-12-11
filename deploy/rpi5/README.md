@@ -92,7 +92,53 @@ Useful flags forwarded by `run_pi5.sh`:
 
 Once packets flow from `192.168.137.236` to `192.168.137.1:5005`, clicking **Calibrate Myo (6-Class / Open -> Fist)** in the laptop's `http://localhost:8080` viewer sends `{"cmd": "calibrate"}` to `192.168.137.236:5006`, triggering guided 6-class calibration on the Pi 5 with status banners rendered back in the browser. (Ensure Pi 5 firewall/ufw if active allows UDP `5006` from `192.168.137.1`.)
 
-## 6. Optional Systemd Auto-Start on the Pi 5
+## 6. ROS 2 Jazzy + `hri_deployment` Integration (Servos & Digital Twin)
+
+ROS 2 Jazzy (`ros-jazzy-ros-base`) and `ETHRoboticsClub/hri_deployment` (`hand_interfaces` + `hand_ros`) are installed on the Raspberry Pi 5 at `/opt/ros/jazzy` and `~/hri_deployment` (`ROS_DOMAIN_ID=42`).
+
+```text
+  Myo BLE / sim ──> emg_driver (/emg_raw, 200 Hz raw int8)
+                         │
+                         ├──> WaveFormer emg_decoder (scripts/run_pi5_ros2.py)
+                         │        ├─> /grip_prediction (hand_interfaces/GripPrediction @ 20 Hz)
+                         │        ├─> ~/reload_model (std_srvs/Trigger)
+                         │        └─> optional UDP :5005 (80B <20f> to laptop Shadow Hand)
+                         │
+                         └──> hand_controller ──> /hand_joint_targets ──> servo_driver ──> /joint_states
+```
+
+Notice `emg_preprocessing` is intentionally skipped because WaveFormer operates directly on raw Myo int8 windows.
+
+### WaveFormer -> `hand.yaml` Grip Mapping (`src/ros2/bridge.py`)
+
+| WaveFormer Intent | `hand.yaml` Grip | Notes |
+| :--- | :--- | :--- |
+| `Relax` | `rest` | Rest short-circuit skips ONNX backbone |
+| `Open` | `open` | Extended open hand |
+| `Close` | `power` | Closed cylindrical grasp |
+| `Wave-In` | `tripod` | Wrist flexion mapped to tripod grasp |
+| `Wave-Out` | `point` | Wrist extension mapped to pointing |
+| `Pinch` | `pinch` | Thumb + index tip pinch |
+
+### Running ROS 2 on the Raspberry Pi 5
+
+```bash
+cd ~/bri_edge
+
+# 1. Full simulation test (simulated Myo + simulated Feetech servos):
+./run_pi5_ros2.sh sim:=true
+
+# 2. Simulation + simultaneous UDP mirror to laptop Shadow Hand (192.168.137.1:5005):
+./run_pi5_ros2.sh sim:=true enable_udp:=true udp_host:=192.168.137.1
+
+# 3. Real Myo armband + real Feetech servos:
+./run_pi5_ros2.sh
+
+# 4. Run 6-class WaveFormer calibration over /emg_raw & trigger /emg_decoder/reload_model:
+./calibrate_pi5_ros2.sh
+```
+
+## 7. Optional Systemd Auto-Start on the Pi 5
 
 ```bash
 sudo cp ~/bri_edge/bri-edge.service /etc/systemd/system/
